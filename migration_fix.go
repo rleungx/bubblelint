@@ -24,6 +24,7 @@ type migration struct {
 	c          *checker
 	tests      map[types.Object]bool
 	values     map[types.Object]bool
+	assertions map[types.Object]bool
 	channels   map[types.Object]*migrationChannel
 	workers    int
 	started    int
@@ -114,6 +115,7 @@ func (c *checker) migrationProtocol(body *ast.BlockStmt, tests map[types.Object]
 	m := &migration{
 		c: c, tests: tests,
 		values:     make(map[types.Object]bool),
+		assertions: make(map[types.Object]bool),
 		channels:   make(map[types.Object]*migrationChannel),
 		timerTotal: constant.MakeInt64(0),
 	}
@@ -213,6 +215,9 @@ func (m *migration) statements(statements []ast.Stmt) bool {
 }
 
 func (m *migration) assign(s *ast.AssignStmt) bool {
+	if m.assignTestifyAssertions(s) {
+		return true
+	}
 	if len(s.Lhs) == 1 && len(s.Rhs) == 1 && s.Tok == token.DEFINE {
 		if call, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok && m.builtin(call.Fun, "make") && len(call.Args) >= 1 && len(call.Args) <= 2 {
 			ch, ok := m.c.pass.TypesInfo.TypeOf(call).(*types.Chan)
@@ -427,6 +432,9 @@ func (m *migration) builtin(expr ast.Expr, name string) bool {
 }
 
 func (m *migration) assertion(call *ast.CallExpr) bool {
+	if m.testifyAssertion(call) {
+		return true
+	}
 	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
 	if !ok {
 		return false

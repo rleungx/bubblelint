@@ -23,6 +23,17 @@ func (c *checker) migrationEntryPoints(callers map[*ast.BlockStmt]map[*ast.Block
 		}
 	}
 	result := make(map[*ast.BlockStmt][]migrationEntry)
+	// Use the same context-sensitive traversal as misuse checks to discover
+	// suite methods and hooks. Registration alone does not execute subtest
+	// hooks, and a promoted method can dispatch to different concrete suites.
+	var suiteTrace *checker
+	for _, pkg := range c.pass.Pkg.Imports() {
+		if pkg.Path() == testifySuitePath {
+			suiteTrace = newChecker(c.pass, 0)
+			suiteTrace.collect(true)
+			break
+		}
+	}
 	for _, root := range c.roots {
 		var entry migrationEntry
 		for fn, body := range c.functions {
@@ -36,6 +47,16 @@ func (c *checker) migrationEntryPoints(callers map[*ast.BlockStmt]map[*ast.Block
 		}
 		seen := make(map[*ast.BlockStmt]bool)
 		pending := []*ast.BlockStmt{root.body}
+		if suiteTrace != nil {
+			// Cache keys describe execution contexts, not the entry root.
+			// Revisit shared helpers so one suite cannot inherit another's hooks.
+			suiteTrace.visited = make(map[visitKey]bool)
+			suiteTrace.suiteEntries = make(map[*ast.BlockStmt]bool)
+			suiteTrace.invoke(root, state{}, nil, &testContext{})
+			for body := range suiteTrace.suiteEntries {
+				pending = append(pending, body)
+			}
+		}
 		for len(pending) != 0 {
 			body := pending[0]
 			pending = pending[1:]

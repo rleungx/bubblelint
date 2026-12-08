@@ -118,7 +118,7 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 		if step.exit {
 			exits = append(exits, step)
 		}
-		for _, successor := range c.flowSuccessors(step.block) {
+		for _, successor := range c.flowSuccessorsIn(step.block, initial) {
 			key := point{successor, current.async}
 			next := steps[key]
 			if next == nil {
@@ -245,6 +245,10 @@ func (c *checker) flowRanges(graph *cfg.CFG) map[*ast.RangeStmt]bool {
 }
 
 func (c *checker) flowSuccessors(block *cfg.Block) []*cfg.Block {
+	return c.flowSuccessorsIn(block, state{})
+}
+
+func (c *checker) flowSuccessorsIn(block *cfg.Block, s state) []*cfg.Block {
 	if len(block.Succs) != 2 || len(block.Nodes) == 0 {
 		return block.Succs
 	}
@@ -260,8 +264,8 @@ func (c *checker) flowSuccessors(block *cfg.Block) []*cfg.Block {
 		}
 	}
 	if condition != nil && block.Nodes[len(block.Nodes)-1] == condition {
-		if value := c.pass.TypesInfo.Types[condition].Value; value != nil && value.Kind() == constant.Bool {
-			if constant.BoolVal(value) {
+		if value := c.booleanValue(condition, s); value != 0 {
+			if value == 2 {
 				return block.Succs[:1]
 			}
 			return block.Succs[1:]
@@ -315,8 +319,8 @@ func (c *checker) walk(node ast.Node, s *state) {
 		case *ast.BinaryExpr:
 			if n.Op == token.LAND || n.Op == token.LOR {
 				c.walk(n.X, s)
-				value := c.pass.TypesInfo.Types[n.X].Value
-				if value == nil || (n.Op == token.LAND) == constant.BoolVal(value) {
+				value := c.booleanValue(n.X, *s)
+				if value == 0 || (n.Op == token.LAND) == (value == 2) {
 					c.walk(n.Y, s)
 				}
 				return false

@@ -51,6 +51,30 @@ ST102 identifies cases for manual review:
 | ST101 | Timeout-based channel checks with verified finite, local producers. |
 | ST102 | Timeout-based completion or readiness checks with a local worker. The worker and its dependencies must be reviewed. |
 
+Misuse checks also follow concrete test suites registered through
+`github.com/stretchr/testify/suite.Run`, including their test methods,
+lifecycle hooks, local helpers, and `Suite.Run` callbacks. Unregistered suites
+and unresolved interface implementations are not treated as test entry points.
+Suite-level hooks retain the supplied T; individual tests and subtests receive
+their own T. Subtest hooks are followed only through reachable `Suite.Run` calls.
+Explicit `SetT` calls leave `suite.T()` ownership unknown. Suite setup and shared
+receiver state are not independent migration boundaries, so migration checks do
+not propose moving entire suite methods into bubbles.
+
+Misuse checks pass immutable boolean arguments, known callbacks, and `*testing.T`
+ownership through local helper calls. Exported helpers in other packages can
+carry bounded summaries of calls, branches, returns, immutable bindings, `go`,
+and `defer`. This includes helpers that wrap `synctest.Test` or forward callbacks
+through another package. Zero-value declarations are supported. If a later
+statement cannot be summarized, earlier supported operations remain checked;
+the unresolved tail does not establish that later calls or pending defers run.
+Operations inside an imported helper are reported at
+the importing call; a callback defined in the current package retains its own
+diagnostic location. These summaries do not require enabling migration checks.
+Dynamic dispatch, reassigned values, recursive callback construction, and
+unsupported helper control flow can leave paths unresolved. The absence of
+diagnostics does not establish that every execution is valid.
+
 Choose individual checks, or start with all checks and exclude some:
 
 ```sh
@@ -279,6 +303,12 @@ to local channels:
 The fix adds the import and wraps the test body. Existing `Sleep` calls,
 `select` branches, timeout values, and assertions stay intact; time advances
 virtually inside the test.
+
+The bounded protocol also accepts common `testify/assert` and `testify/require`
+assertions with primitive or nil operands, including assertions constructed by
+an immutable local `assert.New(t)` or `require.New(t)` binding. Custom value
+types, callbacks, polling assertions, and assertion helpers with known external
+effects remain outside that protocol.
 
 Some tests with helpers, shared state, or more complex control flow can still
 receive ST100 suggestions without a fix. ST101 skips tests outside its verified

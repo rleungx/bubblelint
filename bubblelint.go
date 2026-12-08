@@ -7,8 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"go/version"
-	"sort"
-	"strconv"
+	"maps"
 	"strings"
 	"unicode"
 
@@ -23,10 +22,11 @@ func New(options *Options) *analysis.Analyzer {
 	effects := newMigrationEffectsAnalyzer(func() bool {
 		return selection.enabled&(migrationChecks|checkST102) != 0 || explain
 	})
+	misuse := newMisuseFactsAnalyzer(func() bool { return selection.enabled&misuseChecks != 0 })
 	a := &analysis.Analyzer{
 		Name:     "bubblelint",
 		Doc:      "check testing/synctest usage and find timeout-based concurrent tests",
-		Requires: []*analysis.Analyzer{effects},
+		Requires: []*analysis.Analyzer{effects, misuse},
 	}
 	a.Flags.Var(selection, "checks", "comma-separated checks: all, ST001, ST002, ST003, ST100, ST101, ST102; prefix a name with '-' to disable it")
 	a.Flags.BoolVar(&explain, "explain-migration", explain, "explain blocked and unproven migration candidates; does not offer fixes")
@@ -38,6 +38,7 @@ func New(options *Options) *analysis.Analyzer {
 			c := newChecker(pass, selection.enabled)
 			c.explainMigration = explain
 			c.effects, _ = pass.ResultOf[effects].(*migrationEffectsResult)
+			c.misuseFacts, _ = pass.ResultOf[misuse].(map[*types.Func]*misuseProgram)
 			c.run()
 		}
 		return nil, nil
@@ -60,6 +61,7 @@ type functionResult struct {
 type testContext struct {
 	bubble   bool
 	synctest bool
+	suite    types.Type
 }
 
 type state struct {
@@ -69,6 +71,7 @@ type state struct {
 	suppressSleep     bool
 	suppressMigration bool
 	tests             map[types.Object]testContext
+	values            map[types.Object]argumentValue
 }
 
 type visitKey struct {
@@ -93,6 +96,9 @@ type checker struct {
 	visited         map[visitKey]bool
 	reported        map[token.Pos]map[string]bool
 	roots           []function
+	suiteTMutable   bool
+	suiteEntries    map[*ast.BlockStmt]bool
+	misuseFacts     map[*types.Func]*misuseProgram
 
 	parallelFixes      map[*ast.CallExpr][]analysis.SuggestedFix
 	migrationFixes     map[*ast.CallExpr][]analysis.SuggestedFix
@@ -168,6 +174,11 @@ func (c *checker) collect(includeProduction bool) {
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch n := node.(type) {
+			case *ast.SelectorExpr:
+				// Explicit SetT calls can change ownership through aliases or
+				// helpers. Do not infer suite.T cleanup ownership in that case.
+				method, _ := c.pass.TypesInfo.ObjectOf(n.Sel).(*types.Func)
+				c.suiteTMutable = c.suiteTMutable || testifySuiteMethod(method, "SetT")
 			case *ast.FuncDecl:
 				recordEntry(n.Recv)
 			case *ast.FuncType:
@@ -343,6 +354,10 @@ func (c *checker) callable(expr ast.Expr) (function, bool) {
 // value whose body is outside this package. Diagnostics belong to the callback
 // expression at this registration site, including when it is an alias.
 func (c *checker) callback(expr ast.Expr, s state, callbackT *testContext) {
+	if value, known := c.boundArgument(expr, s); known {
+		c.invokeArgument(value, s, nil, callbackT, expr)
+		return
+	}
 	if fn, ok := c.callable(expr); ok {
 		c.invoke(fn, s, nil, callbackT)
 		return
@@ -351,6 +366,13 @@ func (c *checker) callback(expr ast.Expr, s state, callbackT *testContext) {
 		return
 	}
 	c.checkBubbleOnly(expr, expr, s)
+	if target, receiver := c.misuseTarget(expr); target != nil && target.Program != nil {
+		closure := &misuseClosure{target: target}
+		if receiver != nil {
+			closure.receiver = c.argument(receiver, s)
+		}
+		c.invokeMisuse(closure, s, nil, callbackT, expr)
+	}
 	selector, ok := c.resolve(expr).(*ast.SelectorExpr)
 	if !ok {
 		return
@@ -404,6 +426,11 @@ func (c *checker) methodCall(call *ast.CallExpr) (*types.Func, ast.Expr, []ast.E
 }
 
 func (c *checker) testContext(expr ast.Expr, s state) (testContext, bool) {
+	if call, ok := c.resolve(expr).(*ast.CallExpr); ok {
+		if method, receiver, args := c.methodCall(call); !c.suiteTMutable && testifySuiteMethod(method, "T") && len(args) == 0 {
+			return c.testContext(receiver, s)
+		}
+	}
 	if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
 		if context, known := s.tests[c.pass.TypesInfo.ObjectOf(id)]; known {
 			return context, true
@@ -417,61 +444,41 @@ func (c *checker) testContext(expr ast.Expr, s state) (testContext, bool) {
 }
 
 func (c *checker) invoke(fn function, s state, args []ast.Expr, callbackT *testContext) bool {
+	return c.invokeValues(fn, s, c.arguments(args, s), callbackT)
+}
+
+func (c *checker) invokeValues(fn function, s state, args []argumentValue, callbackT *testContext) bool {
 	reviewCaller := !s.suppressMigration
 	if c.checks&(migrationChecks|checkST102) != 0 && !s.bubble && !s.suppressMigration {
 		s.suppressMigration = c.migrationBarriers[fn.body]
 	}
-	bindings := make(map[types.Object]testContext)
-	for obj, context := range s.tests {
-		// Only lexical captures are available to the callee. Retaining the
-		// dynamic call stack here creates a different cache key for every path
-		// through a shared helper graph.
-		if scope := obj.Parent(); scope != nil && scope.Contains(fn.body.Pos()) {
-			bindings[obj] = context
-		}
-	}
+	bindings, values := capturedArguments(s, fn.body.Pos())
 	index := 0
 	if fn.params != nil {
 		for _, field := range fn.params.List {
 			for _, name := range field.Names {
-				var context testContext
-				known := false
+				var value argumentValue
 				if callbackT != nil && index == 0 {
-					context, known = *callbackT, true
+					value.test = callbackT
 				} else if index < len(args) {
-					context, known = c.testContext(args[index], s)
+					value = args[index]
 				}
 				obj := c.pass.TypesInfo.Defs[name]
 				delete(bindings, obj)
-				if known && obj != nil && !c.assigned[obj] {
-					bindings[obj] = context
+				delete(values, obj)
+				if obj != nil && !c.assigned[obj] {
+					if value.test != nil {
+						bindings[obj] = *value.test
+					} else if value.boolean != 0 || value.local != nil || value.remote != nil {
+						values[obj] = value
+					}
 				}
 				index++
 			}
 		}
 	}
-	s.tests = bindings
-	type binding struct {
-		pos     token.Pos
-		context testContext
-	}
-	var ordered []binding
-	for obj, context := range bindings {
-		ordered = append(ordered, binding{obj.Pos(), context})
-	}
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].pos < ordered[j].pos })
-	var keyText strings.Builder
-	for _, binding := range ordered {
-		keyText.WriteString(strconv.Itoa(int(binding.pos)))
-		if binding.context.bubble {
-			keyText.WriteByte('b')
-		}
-		if binding.context.synctest {
-			keyText.WriteByte('s')
-		}
-		keyText.WriteByte(',')
-	}
-	key := visitKey{fn.body, s.bubble, s.background, s.async, s.suppressSleep, s.suppressMigration, keyText.String()}
+	s.tests, s.values = bindings, values
+	key := visitKey{fn.body, s.bubble, s.background, s.async, s.suppressSleep, s.suppressMigration, argumentBindingsKey(bindings, values)}
 	if result, seen := c.visited[key]; seen {
 		return result
 	}
@@ -491,6 +498,13 @@ func (c *checker) invoke(fn function, s state, args []ast.Expr, callbackT *testC
 }
 
 func (c *checker) call(call *ast.CallExpr, s *state) {
+	if value, known := c.boundArgument(call.Fun, *s); known {
+		s.async = c.invokeArgument(value, *s, c.arguments(call.Args, *s), nil, call) || s.async
+		return
+	}
+	if c.callTestifySuite(call, *s) {
+		return
+	}
 	if c.named(call.Fun, "testing/synctest", "Test") || c.named(call.Fun, "testing/synctest", "Run") {
 		if s.bubble && c.checks&checkST002 != 0 {
 			c.report(call, "ST002", "cannot start a synctest bubble from inside another bubble")
@@ -584,7 +598,21 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 		}
 		// A method expression includes its receiver as the first argument,
 		// while the declaration's parameter list contains only explicit args.
-		s.async = c.invoke(fn, *s, args, nil) || s.async
+		inner := *s
+		if method != nil {
+			receiverObject := method.Origin().Type().(*types.Signature).Recv()
+			if context, known := c.testContext(receiver, *s); known && !c.assigned[receiverObject] {
+				inner.tests = maps.Clone(s.tests)
+				inner.tests[receiverObject] = context
+			}
+		}
+		s.async = c.invoke(fn, inner, args, nil) || s.async
+	} else if target, recv := c.misuseTarget(call.Fun); target != nil && target.Program != nil {
+		closure := &misuseClosure{target: target}
+		if recv != nil {
+			closure.receiver = c.argument(recv, *s)
+		}
+		s.async = c.invokeMisuse(closure, *s, c.arguments(call.Args, *s), nil, call) || s.async
 	}
 }
 
