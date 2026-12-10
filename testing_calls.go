@@ -17,9 +17,9 @@ func (c *checker) testingCall(name string, receiver argumentValue, args []argume
 		}
 		path.async, path.suppressSleep = false, false
 		if newOwner {
-			invoke(args[index], path, c.ownedTest(site.Pos(), path.bubble, false))
+			invoke(args[index], path, c.ownedTest(site.Pos(), path.bubble, false, path.bubbleID))
 		} else if context != nil {
-			path.bubble = context.bubble
+			path.bubble, path.bubbleID = context.bubble, context.bubbleID
 			callbackSite := site
 			if args[index].source != nil {
 				callbackSite = args[index].source

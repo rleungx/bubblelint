@@ -51,6 +51,7 @@ type misuseInstruction struct {
 type misuseBinding struct{ Slot, Value int }
 
 type misuseExpression struct {
+	// N creates a channel; h checks channel use; H projects a fresh timer's C.
 	Kind       byte // ?: unknown, s: scalar, p: input, v: function, c: call, q: effects, u/o: operators, t: conversion, B: builtin, C: collection, r: range
 	Exit       callExit
 	Scalar     scalar
@@ -245,6 +246,13 @@ func (b *misuseBuilder) graph(body *ast.BlockStmt) *misuseProgram {
 		nodes := block.Nodes
 		predicate, conditional := predicates[block]
 		result := misuseBlock{Steps: b.effects(nodes)}
+		if predicate.Kind == 'f' {
+			loop := block.Stmt.(*ast.RangeStmt)
+			if collectionKind(b.c.pass.TypesInfo.TypeOf(loop.X)) == 'c' {
+				operation := &misuseExpression{Kind: 'h', Builtin: "range over channel", Left: b.expressionMode(loop.X, false)}
+				result.Steps = append([]misuseInstruction{{Kind: 'e', Expr: operation}}, result.Steps...)
+			}
+		}
 		stopped := len(result.Steps) > 0 && result.Steps[len(result.Steps)-1].Kind == 'x'
 		if !stopped {
 			if conditional {
@@ -307,7 +315,7 @@ func (b *misuseBuilder) effects(nodes []ast.Node) []misuseInstruction {
 		case *ast.DeferStmt:
 			step.Kind, step.Expr = 'd', b.expression(stmt.Call)
 		case *ast.SendStmt:
-			step.Expr = b.sequence([]ast.Expr{stmt.Chan, stmt.Value})
+			step.Expr = &misuseExpression{Kind: 'h', Builtin: "send on channel", Left: b.expression(stmt.Chan), Right: b.expression(stmt.Value)}
 		case ast.Expr:
 			step.Expr = b.expression(stmt)
 		default:
@@ -429,6 +437,11 @@ func (b *misuseBuilder) expressionMode(expr ast.Expr, effects bool) *misuseExpre
 		return &misuseExpression{Kind: '?'}
 	}
 	if effects {
+		if id, ok := expr.(*ast.Ident); ok {
+			if builtin, ok := b.c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && builtin.Name() == "close" {
+				return &misuseExpression{Kind: 'v', Target: &misuseTarget{Package: "builtin", Name: "close"}}
+			}
+		}
 		if target, receiver := b.c.misuseTarget(expr); target != nil {
 			if local, ok := b.c.functions[b.c.object(expr).Origin()]; ok {
 				target.Program, _ = b.function(b.c.object(expr), local, nil, b.left)
@@ -466,6 +479,13 @@ func (b *misuseBuilder) expressionMode(expr ast.Expr, effects bool) *misuseExpre
 					return &misuseExpression{Kind: 'R'}
 				}
 				return &misuseExpression{Kind: '?'}
+			}
+			if builtin, ok := b.c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && builtin.Name() == "make" && collectionKind(b.c.pass.TypesInfo.TypeOf(expr)) == 'c' {
+				result := &misuseExpression{Kind: 'N'}
+				for _, arg := range expr.Args[1:] {
+					result.Args = append(result.Args, child(arg))
+				}
+				return result
 			}
 			if builtin, ok := b.c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && builtin.Name() == "make" && collectionKind(b.c.pass.TypesInfo.TypeOf(expr)) == 's' && len(expr.Args) >= 2 {
 				values := make([]*misuseExpression, len(expr.Args)-1)
@@ -520,6 +540,9 @@ func (b *misuseBuilder) expressionMode(expr ast.Expr, effects bool) *misuseExpre
 		}
 		return &misuseExpression{Kind: 'v', Target: &misuseTarget{Program: program, CaptureTypes: true}, Captures: captures}
 	case *ast.UnaryExpr:
+		if expr.Op == token.ARROW && effects {
+			return &misuseExpression{Kind: 'h', Builtin: "receive from channel", Left: child(expr.X)}
+		}
 		if expr.Op == token.NOT || expr.Op == token.ADD || expr.Op == token.SUB || expr.Op == token.XOR {
 			value := child(expr.X)
 			if value == nil {
@@ -555,6 +578,11 @@ func (b *misuseBuilder) expressionMode(expr ast.Expr, effects bool) *misuseExpre
 			return b.sequence([]ast.Expr{expr.X})
 		}
 	case *ast.SelectorExpr:
+		if expr.Sel.Name == "C" {
+			if b.c.freshTimerChannel(expr.X) {
+				return &misuseExpression{Kind: 'H', Left: child(expr.X)}
+			}
+		}
 		if effects {
 			return b.sequence([]ast.Expr{expr.X})
 		}
@@ -597,14 +625,18 @@ func misuseRelevant(program *misuseProgram) bool {
 		if expr == nil {
 			return false
 		}
-		if expr.Exit != 0 || expr.Kind == 'R' {
+		if expr.Exit != 0 || expr.Kind == 'R' || expr.Kind == 'N' || expr.Kind == 'h' || expr.Kind == 'H' {
 			return true
 		}
 		if expr.Kind == 'c' && expr.Left != nil && expr.Left.Kind == 'p' {
 			return true
 		}
-		if target := expr.Target; target != nil && (target.Exit != 0 || target.Package == "testing/synctest" || target.Testing || target.Program != nil && misuseRelevant(target.Program)) {
-			return true
+		if target := expr.Target; target != nil {
+			resource := target.Package == "builtin" && target.Name == "close" ||
+				target.Package == "time" && (resourceKind(target.Package, target.Name) != 0 || target.Name == "Stop" || target.Name == "Reset")
+			if resource || target.Exit != 0 || target.Package == "testing/synctest" || target.Testing || target.Program != nil && misuseRelevant(target.Program) {
+				return true
+			}
 		}
 		if expression(expr.Left) || expression(expr.Right) || expression(expr.Receiver) {
 			return true

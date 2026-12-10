@@ -168,14 +168,21 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 		// The point owns its input. Successors receive independent snapshots.
 		current := step.input
 		current.async = step.async
+		if predicates[step.block].Kind == 'f' {
+			loop := step.block.Stmt.(*ast.RangeStmt)
+			c.checkResource(c.argument(loop.X, current), current, loop.X, "range over channel")
+		}
 		for _, node := range step.block.Nodes {
 			func() {
 				if deferred, ok := node.(*ast.DeferStmt); ok {
 					// Evaluate the function and arguments at registration, but
 					// execute the call only while unwinding a reachable exit.
-					c.walkCallInputs(deferred.Call, &current)
+					function, args, prepared := c.prepareTimerCall(deferred.Call, &current)
+					if !prepared {
+						c.walkCallInputs(deferred.Call, &current)
+						function, args = c.argument(deferred.Call.Fun, current), c.arguments(deferred.Call.Args, current)
+					}
 					if current.store.exit.continues() {
-						function, args := c.argument(deferred.Call.Fun, current), c.arguments(deferred.Call.Args, current)
 						step.defers = append(step.defers, deferredCall{call: deferred.Call, bindings: current, function: function, args: args})
 						deferValues = append(deferValues, function)
 						deferValues = append(deferValues, args...)
@@ -512,6 +519,20 @@ func (c *checker) walk(node ast.Node, s *state) {
 		switch n := node.(type) {
 		case *ast.FuncLit:
 			return false
+		case *ast.SendStmt:
+			c.walk(n.Chan, s)
+			channel := c.argument(n.Chan, *s)
+			c.walk(n.Value, s)
+			if channel.key(s.store) == c.argument(n.Chan, *s).key(s.store) {
+				c.checkResource(channel, *s, n, "send on channel")
+			}
+			return false
+		case *ast.UnaryExpr:
+			if n.Op == token.ARROW {
+				c.walk(n.X, s)
+				c.checkResource(c.argument(n.X, *s), *s, n, "receive from channel")
+				return false
+			}
 		case *ast.BinaryExpr:
 			if n.Op == token.LAND || n.Op == token.LOR {
 				c.walk(n.X, s)
@@ -522,10 +543,13 @@ func (c *checker) walk(node ast.Node, s *state) {
 				return false
 			}
 		case *ast.GoStmt:
-			c.walkCallInputs(n.Call, s)
+			function, args, prepared := c.prepareTimerCall(n.Call, s)
+			if !prepared {
+				c.walkCallInputs(n.Call, s)
+				function, args = c.argument(n.Call.Fun, *s), c.arguments(n.Call.Args, *s)
+			}
 			s.async = true
-			value := concurrentValue(c.argument(n.Call.Fun, *s), s.store)
-			args := c.arguments(n.Call.Args, *s)
+			value := concurrentValue(function, s.store)
 			for i := range args {
 				args[i] = concurrentValue(args[i], s.store)
 			}
@@ -535,6 +559,10 @@ func (c *checker) walk(node ast.Node, s *state) {
 			c.invokeArgument(value, worker, args, nil, n.Call, n.Call.Ellipsis.IsValid())
 			return false
 		case *ast.CallExpr:
+			if function, args, prepared := c.prepareTimerCall(n, s); prepared {
+				s.async = c.invokeArgument(function, *s, args, nil, n, n.Ellipsis.IsValid()) || s.async
+				return false
+			}
 			c.walkCallInputs(n, s)
 			c.call(n, s)
 			return false

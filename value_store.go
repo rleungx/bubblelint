@@ -156,6 +156,9 @@ func joinArgument(left, right argumentValue) argumentValue {
 	if left == right {
 		return left
 	}
+	if left.resource != nil && right.resource != nil && *left.resource == *right.resource {
+		return left
+	}
 	if left.scalar.Kind != 0 && left.scalar == right.scalar {
 		return argumentValue{scalar: left.scalar}
 	}

@@ -256,7 +256,7 @@ func valueIdentityConversion(typ types.Type) bool {
 		return false
 	}
 	switch typ.Underlying().(type) {
-	case *types.Signature, *types.Pointer:
+	case *types.Signature, *types.Pointer, *types.Chan:
 		return true
 	}
 	return false

@@ -30,7 +30,7 @@ func New(options *Options) *analysis.Analyzer {
 		Requires: []*analysis.Analyzer{effects, misuse},
 	}
 	a.Flags.Var(runners, "test-runners", "comma-separated reflected test runner functions; replaces the built-in list")
-	a.Flags.Var(selection, "checks", "comma-separated checks: all, ST001, ST002, ST003, ST100, ST101, ST102; prefix a name with '-' to disable it")
+	a.Flags.Var(selection, "checks", "comma-separated checks: all, ST001, ST002, ST003, ST004, ST100, ST101, ST102; prefix a name with '-' to disable it")
 	a.Flags.BoolVar(&explain, "explain-migration", explain, "explain blocked and unproven migration candidates; does not offer fixes")
 	a.Run = func(pass *analysis.Pass) (any, error) {
 		if selection.err != nil {
@@ -65,6 +65,7 @@ type functionResult struct {
 // testContext separates the T's cleanup execution context from the restrictions
 // on the special T supplied by synctest.Test. A missing binding is unknown.
 type testContext struct {
+	bubbleID *bubbleIdentity
 	bubble   bool
 	synctest bool
 	suite    types.Type
@@ -72,6 +73,7 @@ type testContext struct {
 }
 
 type state struct {
+	bubbleID          *bubbleIdentity
 	bubble            bool
 	background        bool
 	async             bool
@@ -123,6 +125,7 @@ type checker struct {
 	suiteEntries    map[*ast.BlockStmt]bool
 	misuseFacts     map[*types.Func]*misuseProgram
 	cleanupOwners   map[cleanupOwner]*cleanupOwner
+	bubbles         map[bubbleIdentity]*bubbleIdentity
 
 	parallelFixes      map[*ast.CallExpr][]analysis.SuggestedFix
 	migrationFixes     map[*ast.CallExpr][]analysis.SuggestedFix
@@ -352,7 +355,7 @@ func (c *checker) run() {
 		s := state{store: newValueStore()}
 		var context *testContext
 		if entry.kind == 'T' || entry.kind == 'B' || entry.kind == 'F' {
-			context = c.ownedTest(entry.function.body.Pos(), false, false)
+			context = c.ownedTest(entry.function.body.Pos(), false, false, nil)
 		}
 		c.invoke(entry.function, s, nil, context)
 	}
@@ -558,7 +561,7 @@ func (c *checker) invokeValues(fn function, s state, args []argumentValue, callb
 		}
 	}
 	s.tests, s.values = bindings, values
-	identity := argumentBindingsKey(bindings, values, s.store) + fmt.Sprint(s.typeArgs, s.recoverable)
+	identity := argumentBindingsKey(bindings, values, s.store) + fmt.Sprint(s.typeArgs, s.recoverable) + fmt.Sprintf("/%p", s.bubbleID)
 	var locations []string
 	for obj, reference := range s.references {
 		if _, captured := values[obj]; captured && !parameters[obj] && c.capturedWrites[obj] {
@@ -642,6 +645,7 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 			return
 		}
 	}
+	c.checkResourceCall(call, *s)
 	callerRecoverable := s.recoverable
 	s.recoverable = false
 	defer func() { s.recoverable = callerRecoverable }()
@@ -669,10 +673,11 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 		}
 		if index < len(call.Args) {
 			inner := *s
+			inner.bubbleID = c.bubbleIdentity(call, nil)
 			inner.bubble, inner.background, inner.async = true, false, false
 			var callbackT *testContext
 			if index == 1 {
-				callbackT = c.ownedTest(call.Pos(), true, true)
+				callbackT = c.ownedTest(call.Pos(), true, true, inner.bubbleID)
 			}
 			c.callback(call.Args[index], inner, callbackT)
 		}

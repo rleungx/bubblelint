@@ -1,8 +1,8 @@
 # Analysis coverage
 
 bubblelint checks reachable test paths for synctest misuse. This document covers
-the entry points, runner protocols, and analysis limits behind ST001, ST002, and
-ST003. For migration suggestions, see [Migration checks](migration.md).
+the entry points, runner protocols, and analysis limits behind ST001 through
+ST004. For migration suggestions, see [Migration checks](migration.md).
 
 ## Test entry points
 
@@ -80,6 +80,33 @@ values and arguments are captured at registration; closure captures read their
 cells when invoked. Concurrent writers invalidate the parent's knowledge, and
 concurrent callbacks cannot assume a mutable capture still has its
 registration-time value.
+
+## Resource isolation
+
+ST004 reports operations on channels, timers and tickers created in a different
+synctest bubble. It covers channel sends, receives, `select` cases, `close` and
+channel ranges, as well as Timer/Ticker `Stop` and `Reset`. These restrictions
+come from [synctest's resource ownership rules](https://pkg.go.dev/testing/synctest).
+
+The analyzer recognizes `make(chan ...)`, `time.After`, `time.Tick`,
+`time.NewTimer`, `time.NewTicker` and `time.AfterFunc`. For `Tick` and `NewTicker`,
+it requires a known positive duration. Channel aliases and direction conversions
+preserve ownership. Supported local and imported helpers, deferred calls and
+testing cleanup callbacks use the execution bubble of the operation, which can
+differ from the bubble where a callback was registered. Resources created
+outside bubbles are not reported by this rule.
+
+Ownership is bounded by static bubble call sites. Repeated executions of one
+site may share an identity, so crossings between those executions can be missed.
+Arbitrary factory return values, mutable fields, container elements, package
+variables and pointer escapes are not generally tracked. A timer's `C` field is
+writable: only direct projections such as `time.NewTimer(d).C` preserve channel
+ownership; reading `timer.C` later does not. Unknown ownership and mixed
+known/unknown values are skipped. ST004 does not currently check WaitGroup or
+Cond ownership, concurrent `synctest.Wait` calls, or virtual-time deadlocks.
+Operations whose operands change ownership during argument evaluation are also
+skipped: Go leaves the order of some variable reads and function calls
+[unspecified](https://go.dev/ref/spec#Order_of_evaluation).
 
 ## Cleanup and termination
 

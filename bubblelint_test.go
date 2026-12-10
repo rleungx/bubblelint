@@ -43,7 +43,7 @@ func TestIndependentFlags(t *testing.T) {
 	if err := first.Flags.Set("checks", "ST003"); err != nil {
 		t.Fatal(err)
 	}
-	if second.Flags.Lookup("checks").Value.String() != "ST001,ST002,ST003" {
+	if second.Flags.Lookup("checks").Value.String() != "ST001,ST002,ST003,ST004" {
 		t.Fatal("analyzers share mutable settings")
 	}
 }

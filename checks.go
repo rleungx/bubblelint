@@ -32,10 +32,11 @@ const (
 	checkST001 checkSet = 1 << iota
 	checkST002
 	checkST003
+	checkST004
 	checkST100
 	checkST101
 	checkST102
-	misuseChecks    = checkST001 | checkST002 | checkST003
+	misuseChecks    = checkST001 | checkST002 | checkST003 | checkST004
 	migrationChecks = checkST100 | checkST101
 	allChecks       = misuseChecks | migrationChecks | checkST102
 )
@@ -48,6 +49,8 @@ func checkID(name string) checkSet {
 		return checkST002
 	case "ST003":
 		return checkST003
+	case "ST004":
+		return checkST004
 	case "ST100":
 		return checkST100
 	case "ST101":
@@ -70,7 +73,7 @@ func parseChecks(entries []string) (checkSet, error) {
 		name, disable := strings.CutPrefix(entry, "-")
 		checks := checkID(name)
 		if checks == 0 {
-			return 0, fmt.Errorf("checks: invalid entry %q; use all or ST001, ST002, ST003, ST100, ST101, ST102, optionally prefixed with '-'", entry)
+			return 0, fmt.Errorf("checks: invalid entry %q; use all or ST001, ST002, ST003, ST004, ST100, ST101, ST102, optionally prefixed with '-'", entry)
 		}
 		if disable {
 			enabled &^= checks
@@ -91,7 +94,7 @@ type checkSelection struct {
 }
 
 func newCheckSelection(options *Options) *checkSelection {
-	entries := []string{"ST001", "ST002", "ST003"}
+	entries := []string{"ST001", "ST002", "ST003", "ST004"}
 	if options != nil && options.Checks != nil {
 		entries = append([]string{}, options.Checks...)
 	}

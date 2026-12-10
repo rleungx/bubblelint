@@ -18,7 +18,7 @@ Run in your project's module directory:
 bubblelint ./...
 ```
 
-This runs the three misuse checks. Migration suggestions are opt-in.
+This runs the four misuse checks. Migration suggestions are opt-in.
 For reproducible builds, replace `@main` with a specific commit.
 
 ## Example
@@ -44,7 +44,7 @@ func TestWorker(t *testing.T) {
 
 ## Checks
 
-ST001, ST002, and ST003 run by default. ST100 and ST101 suggest migrations;
+ST001 through ST004 run by default. ST100 and ST101 suggest migrations;
 ST102 identifies candidates for manual review.
 
 | Code | What it finds | Automatic fix |
@@ -52,6 +52,7 @@ ST102 identifies candidates for manual review.
 | ST001 | `synctest.Wait` or Go 1.27+ `synctest.Sleep` called outside a bubble. | None |
 | ST002 | A synctest bubble started inside another bubble. | None |
 | ST003 | `Run`, `Parallel`, or `Deadline` called on the `*testing.T` provided by `synctest.Test`. | Remove eligible `t.Parallel()` calls |
+| ST004 | A channel, Timer, or Ticker created in a bubble used from outside that bubble. | None |
 | ST100 | Sleeps used after starting asynchronous work. | Wrap eligible tests in `synctest.Test` |
 | ST101 | Timeout-based channel checks with verified finite, local producers. | Wrap eligible tests in `synctest.Test` |
 | ST102 | Timeout-based completion or readiness checks with a local worker. | Manual review only |
@@ -160,7 +161,7 @@ The plugin accepts these settings under `linters.settings.custom.bubblelint.sett
 
 | Setting | Default | Usage |
 | --- | --- | --- |
-| `checks` | `[ST001, ST002, ST003]` | Use rule names and exclusions, such as `[all, -ST101]`; `[]` disables all checks. |
+| `checks` | `[ST001, ST002, ST003, ST004]` | Use rule names and exclusions, such as `[all, -ST101]`; `[]` disables all checks. |
 | `explain-migration` | `false` | Include explanations for withheld migration candidates. |
 | `test-runners` | `[google.golang.org/grpc/internal/grpctest.RunSubTests]` | Replace the reflected runner list; `[]` disables these models. |
 
@@ -196,6 +197,11 @@ Misuse checks start from tests, benchmarks, fuzz targets, `TestMain`, and runnab
 examples. They follow local and imported helpers, known callbacks, and testing
 object ownership. Migration checks use ordinary test and subtest boundaries.
 Diagnostics in generated files are suppressed.
+
+ST004 checks channel sends, receives, closes and ranges, plus Timer/Ticker
+`Stop` and `Reset`, when it can establish the creating bubble. It follows local
+aliases and supported helpers. Mutable fields, containers and arbitrary factory
+returns can hide ownership. See [resource isolation coverage](docs/analysis.md#resource-isolation).
 
 A scan without findings does not prove every execution is valid. Dynamic calls,
 unresolved interfaces, shared mutable state, and analysis work limits can leave

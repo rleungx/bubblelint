@@ -12,6 +12,7 @@ import (
 )
 
 type cleanupOwner struct {
+	bubbleID         *bubbleIdentity
 	pos              token.Pos
 	bubble, synctest bool
 }
@@ -19,13 +20,13 @@ type cleanupOwner struct {
 func testContextKey(context *testContext) string {
 	key := fmt.Sprintf("%t/%t/%s", context.bubble, context.synctest, suiteTypeKey(context.suite))
 	if context.owner != nil {
-		key += fmt.Sprintf("/@%d", context.owner.pos)
+		key += fmt.Sprintf("/@%d/%p", context.owner.pos, context.bubbleID)
 	}
 	return key
 }
 
-func (c *checker) ownedTest(pos token.Pos, bubble, synctest bool) *testContext {
-	key := cleanupOwner{pos: pos, bubble: bubble, synctest: synctest}
+func (c *checker) ownedTest(pos token.Pos, bubble, synctest bool, id *bubbleIdentity) *testContext {
+	key := cleanupOwner{pos: pos, bubble: bubble, synctest: synctest, bubbleID: id}
 	if c.cleanupOwners == nil {
 		c.cleanupOwners = make(map[cleanupOwner]*cleanupOwner)
 	}
@@ -34,7 +35,7 @@ func (c *checker) ownedTest(pos token.Pos, bubble, synctest bool) *testContext {
 		owner = &key
 		c.cleanupOwners[key] = owner
 	}
-	return &testContext{bubble: bubble, synctest: synctest, owner: owner}
+	return &testContext{bubble: bubble, synctest: synctest, owner: owner, bubbleID: id}
 }
 
 type cleanupRegistration struct {
@@ -128,7 +129,7 @@ func (stack *cleanupStack) visit(visit func(string, cleanupNode)) {
 func (s *valueStore) cleanupKey() string {
 	var keys []string
 	for owner, stack := range s.cleanups {
-		prefix := fmt.Sprintf("%d/%t/%t", owner.pos, owner.bubble, owner.synctest)
+		prefix := fmt.Sprintf("%d/%t/%t/%p", owner.pos, owner.bubble, owner.synctest, owner.bubbleID)
 		for head := range stack.heads {
 			keys = append(keys, prefix+"@"+head)
 		}
@@ -151,7 +152,7 @@ func (c *checker) registerCleanup(context *testContext, value argumentValue, s s
 	}
 	identity := fmt.Sprintf("%d/%s/%s", site.Pos(), value.key(s.store), valueLocationKey(value))
 	hash := sha256.Sum256([]byte(identity))
-	policy := state{bubble: context.bubble, suppressMigration: s.suppressMigration, typeArgs: s.typeArgs}
+	policy := state{bubble: context.bubble, bubbleID: context.bubbleID, suppressMigration: s.suppressMigration, typeArgs: s.typeArgs}
 	call := &cleanupRegistration{id: hex.EncodeToString(hash[:]), value: value, site: site, policy: policy}
 	s.store.cleanupOperation(context.owner, call)
 }

@@ -21,6 +21,7 @@ type argumentValue struct {
 	collection   *collection
 	source       ast.Expr // diagnostic provenance of this value use
 	callback     bool     // preserve the originating reference when forwarded through parameters
+	resource     *bubbleResource
 	test         *testContext
 	local        *boundCallback
 	remote       *misuseClosure
@@ -167,6 +168,9 @@ func (c *checker) argument(expr ast.Expr, s state) argumentValue {
 		}
 		return value
 	}
+	if value, known := c.resourceValue(expr, s); known {
+		return value
+	}
 	if context, known := c.testContext(expr, s); known {
 		return argumentValue{test: &context}
 	}
@@ -299,6 +303,8 @@ func (v argumentValue) keyAt(depth int, ctx *dependencyContext) string {
 		return "f" + valueDependencies(v, depth, ctx)
 	case v.remote != nil:
 		return "r" + valueDependencies(v, depth, ctx)
+	case v.resource != nil:
+		return fmt.Sprintf("resource/%c/%p", v.resource.kind, v.resource.owner)
 	case v.collection != nil:
 		return fmt.Sprintf("c%c/%t/%v/%v", v.collection.Kind, v.collection.Nil, v.collection.Length, v.collection.Capacity)
 	case v.test != nil:

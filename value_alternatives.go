@@ -8,7 +8,7 @@ import "sort"
 type argumentAlternatives struct{ values []argumentValue }
 
 func (v argumentValue) hasIdentity() bool {
-	return v.local != nil || v.remote != nil || v.test != nil || v.alternatives != nil
+	return v.resource != nil || v.local != nil || v.remote != nil || v.test != nil || v.alternatives != nil
 }
 
 func (v argumentValue) depth() int {

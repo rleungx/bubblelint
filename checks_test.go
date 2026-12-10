@@ -16,6 +16,7 @@ func TestChecks(t *testing.T) {
 		{"empty", []string{}, 0},
 		{"all", []string{"all"}, allChecks},
 		{"one", []string{"ST003"}, checkST003},
+		{"isolation", []string{"ST004"}, checkST004},
 		{"review", []string{"ST102"}, checkST102},
 		{"multiple", []string{"ST001", "ST101"}, checkST001 | checkST101},
 		{"exclude", []string{"all", "-ST101"}, allChecks &^ checkST101},
@@ -92,7 +93,7 @@ func TestChecksHelp(t *testing.T) {
 	var output bytes.Buffer
 	a.Flags.SetOutput(&output)
 	a.Flags.PrintDefaults()
-	if got := output.String(); !strings.Contains(got, "-checks") || !strings.Contains(got, "default ST001,ST002,ST003") || strings.Contains(got, "panic") {
+	if got := output.String(); !strings.Contains(got, "-checks") || !strings.Contains(got, "default ST001,ST002,ST003,ST004") || strings.Contains(got, "panic") {
 		t.Fatalf("unexpected checks help: %s", got)
 	}
 	for _, removed := range []string{"suggest", "check-misuse"} {

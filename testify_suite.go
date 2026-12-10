@@ -36,7 +36,8 @@ func (c *checker) callTestifySuite(call *ast.CallExpr, s state) bool {
 		inner.async, inner.suppressMigration = false, true
 		if known {
 			context.bubble, context.synctest = s.bubble, false
-			context.owner = c.ownedTest(call.Pos(), s.bubble, false).owner
+			context.bubbleID = s.bubbleID
+			context.owner = c.ownedTest(call.Pos(), s.bubble, false, s.bubbleID).owner
 			inner.tests = maps.Clone(s.tests)
 			if id, ok := c.resolve(receiver).(*ast.Ident); ok {
 				inner.tests[c.pass.TypesInfo.ObjectOf(id)] = context
@@ -76,7 +77,7 @@ func (c *checker) callTestifySuite(call *ast.CallExpr, s state) bool {
 		c.report(call, "ST003", "suite.Run calls testing.T.Run on the *testing.T provided by synctest.Test")
 	} else {
 		for _, method := range tests {
-			context := c.ownedTest(method.Pos(), s.bubble, false)
+			context := c.ownedTest(method.Pos(), s.bubble, false, s.bubbleID)
 			context.suite = typ
 			for _, hook := range []string{"SetupTest", "BeforeTest"} {
 				c.invokeSuiteHook(typ, hook, inner, context)

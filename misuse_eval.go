@@ -3,6 +3,7 @@ package bubblelint
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"strings"
 )
@@ -70,6 +71,13 @@ func (e *misuseEvaluation) call(closure *misuseClosure, s state, args []argument
 		}
 		receiver, args = args[0], args[1:]
 	}
+	if target.Package == "builtin" && target.Name == "close" && len(args) == 1 {
+		e.c.checkResource(args[0], s, e.site, "close")
+		return
+	}
+	if target.Package == "time" && (target.Name == "Stop" || target.Name == "Reset") {
+		e.c.checkResource(receiver, s, e.site, "time."+target.Name)
+	}
 	if target.Package == "testing/synctest" {
 		switch target.Name {
 		case "Wait", "Sleep":
@@ -80,10 +88,11 @@ func (e *misuseEvaluation) call(closure *misuseClosure, s state, args []argument
 			if s.bubble {
 				e.c.report(e.site, "ST002", "cannot start a synctest bubble from inside another bubble through this helper")
 			}
+			s.bubbleID = e.c.bubbleIdentity(e.site, target)
 			index := 0
 			var context *testContext
 			if target.Name == "Test" {
-				index, context = 1, e.c.ownedTest(e.site.Pos(), true, true)
+				index, context = 1, e.c.ownedTest(e.site.Pos(), true, true, s.bubbleID)
 			}
 			if index < len(args) {
 				s.bubble, s.background, s.async = true, false, false
@@ -190,6 +199,21 @@ func (e *misuseEvaluation) prepare(expr *misuseExpression, inputs map[int]argume
 	for _, arg := range expr.Args {
 		call.args = append(call.args, e.expression(arg, inputs, s))
 	}
+	if call.function.remote != nil {
+		target := call.function.remote.target
+		if target.Package == "time" && (target.Name == "Stop" || target.Name == "Reset") {
+			if expr.Left.Kind == 'p' || expr.Left.Kind == 'v' && (expr.Left.Receiver == nil || expr.Left.Receiver.Kind == 'p') {
+				if call.function.key(s.store) != e.expression(expr.Left, inputs, s).key(s.store) {
+					call.function = argumentValue{}
+				}
+			}
+			for i, arg := range expr.Args {
+				if arg.Kind == 'p' && call.args[i].key(s.store) != e.expression(arg, inputs, s).key(s.store) {
+					call.args[i] = argumentValue{}
+				}
+			}
+		}
+	}
 	return call
 }
 
@@ -244,7 +268,37 @@ func (e *misuseEvaluation) expression(expr *misuseExpression, inputs map[int]arg
 			e.expression(child, inputs, s)
 		}
 	case 'c':
-		e.invoke(e.prepare(expr, inputs, s), s)
+		call := e.prepare(expr, inputs, s)
+		e.invoke(call, s)
+		if call.function.remote != nil {
+			target := call.function.remote.target
+			kind := resourceKind(target.Package, target.Name)
+			if kind != 0 {
+				if target.Name == "Tick" || target.Name == "NewTicker" {
+					if len(call.args) == 0 || call.args[0].scalar.Kind == constant.Unknown || constant.Sign(call.args[0].scalar.value()) <= 0 {
+						return argumentValue{}
+					}
+				}
+				return newBubbleResource(kind, s)
+			}
+		}
+	case 'N':
+		for _, arg := range expr.Args {
+			e.expression(arg, inputs, s)
+		}
+		return newBubbleResource('c', s)
+	case 'h':
+		value := e.expression(expr.Left, inputs, s)
+		e.expression(expr.Right, inputs, s)
+		if expr.Left != nil && expr.Left.Kind == 'p' && value.key(s.store) != e.expression(expr.Left, inputs, s).key(s.store) {
+			return argumentValue{}
+		}
+		e.c.checkResource(value, s, e.site, expr.Builtin)
+	case 'H':
+		value := e.expression(expr.Left, inputs, s)
+		if value.resource != nil && (value.resource.kind == 't' || value.resource.kind == 'k') {
+			return argumentValue{resource: &bubbleResource{kind: 'c', owner: value.resource.owner}}
+		}
 	case 'u':
 		return argumentValue{scalar: unaryScalar(expr.Op, e.expression(expr.Left, inputs, s).scalar, expr.Type.specialize(e.typeArgs))}
 	case 'o':

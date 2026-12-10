@@ -102,7 +102,7 @@ func (c *checker) callTestRunner(call *ast.CallExpr, s state) bool {
 		inner := s
 		inner.async, inner.suppressMigration, inner.finishing = false, true, nil
 		inner.store = s.store.clone()
-		context := c.ownedTest(method.Pos(), s.bubble, false)
+		context := c.ownedTest(method.Pos(), s.bubble, false, s.bubbleID)
 		if setup := reflectedTestHook(typ, "Setup"); setup != nil {
 			c.invokeReflectedTest(setup, inner, context, call)
 		}
