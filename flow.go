@@ -5,28 +5,99 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 
 	"golang.org/x/tools/go/cfg"
 )
 
 // flowStep records a reachable CFG block and its incoming async state. Keeping
 // both states separate avoids carrying work from a returning branch into the
-// fallthrough branch. There are at most two steps per block.
+// fallthrough branch. Scalar bindings specialize reachable paths, with a hard
+// per-function state budget for cyclic or combinatorial inputs.
 type flowStep struct {
 	block        *cfg.Block
 	async        bool
 	out          bool
 	exit         bool
-	defers       []*ast.CallExpr
+	entry        bool
+	defers       []deferredCall
+	input        state
+	output       state
 	predecessors []*flowStep
 }
 
-func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
+type deferredCall struct {
+	call     *ast.CallExpr
+	bindings state
+	function argumentValue
+	args     []argumentValue
+}
+
+const flowStateBudget = 4096
+
+func cloneState(s state) state {
+	s.tests = maps.Clone(s.tests)
+	s.values = maps.Clone(s.values)
+	s.references = maps.Clone(s.references)
+	s.store = s.store.clone()
+	return s
+}
+
+func refreshState(s state) state {
+	s.values, s.tests = maps.Clone(s.values), maps.Clone(s.tests)
+	for obj, reference := range s.references {
+		value := reference.read(s.store)
+		s.values[obj] = value
+		delete(s.tests, obj)
+		if value.test != nil {
+			if s.tests == nil {
+				s.tests = make(map[types.Object]testContext)
+			}
+			s.tests[obj] = *value.test
+		}
+	}
+	return s
+}
+
+// controlFlow normalizes range edges once for local execution and exported facts.
+func (c *checker) controlFlow(body *ast.BlockStmt) (*cfg.CFG, map[*ast.RangeStmt]bool, map[*cfg.Block]flowPredicate) {
 	graph := cfg.New(body, func(call *ast.CallExpr) bool {
 		stops, _ := c.flowTermination(call)
 		return !stops
 	})
-	boundedRanges := c.flowRanges(graph)
+	bounded := c.flowRanges(graph)
+	return graph, bounded, c.flowPredicates(body, graph)
+}
+
+func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
+	callerStore := initial.store
+	before := initial.store.history
+	graph, boundedRanges, predicates := c.controlFlow(body)
+	edges := make([][]int, len(graph.Blocks))
+	for i, block := range graph.Blocks {
+		for _, next := range block.Succs {
+			edges[i] = append(edges[i], int(next.Index))
+		}
+	}
+	headers := cycleHeaders(edges)
+	widenings := make(map[*cfg.Block]*valueWidening[types.Object])
+	converge := func(block *cfg.Block, s state) state {
+		s = refreshState(s)
+		if headers[block.Index] {
+			widening := widenings[block]
+			if widening == nil {
+				widening = new(valueWidening[types.Object])
+				widenings[block] = widening
+			}
+			s.values = widening.apply(s.values)
+			s.store = s.store.clone()
+			for obj, reference := range s.references {
+				s.store.write(reference.location(), s.values[obj])
+			}
+		}
+		return s
+	}
+	initial = converge(graph.Blocks[0], initial)
 	// go/cfg puts select receive assignments in the evaluation block and
 	// repeats their first LHS in the selected case. The RHS is evaluated
 	// before selecting; all LHS expressions are evaluated only in that case.
@@ -68,47 +139,81 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 		return true
 	})
 	type point struct {
-		block *cfg.Block
-		async bool
+		block    *cfg.Block
+		async    bool
+		bindings string
 	}
-	entry := &flowStep{block: graph.Blocks[0], async: initial.async}
-	steps := map[point]*flowStep{{entry.block, entry.async}: entry}
+	entry := &flowStep{block: graph.Blocks[0], async: initial.async, input: initial, entry: true}
+	steps := map[point]*flowStep{{entry.block, entry.async, argumentBindingsKey(initial.tests, initial.values, initial.store) + initial.store.cleanupKey()}: entry}
 	queue := []*flowStep{entry}
 	var exits []*flowStep
+	var aborted []*valueStore
+	truncated := false
+	recordExit := func(step *flowStep, current state) {
+		if exit := current.store.exit & (panics | goexits); exit != 0 {
+			path := cloneState(current)
+			path.store.exit = exit
+			exits = append(exits, &flowStep{block: step.block, entry: step.entry, exit: true, out: current.async, output: path, defers: append([]deferredCall{}, step.defers...), predecessors: append([]*flowStep{}, step.predecessors...)})
+		}
+		if exit := current.store.exit & (exitsProcess | blocksForever); exit != 0 {
+			path := current.store.clone()
+			path.exit = exit
+			aborted = append(aborted, path)
+		}
+	}
 	hasDefers := false
+	var deferValues []argumentValue
 	for head := 0; head < len(queue); head++ {
 		step := queue[head]
-		current := initial
+		// The point owns its input. Successors receive independent snapshots.
+		current := step.input
 		current.async = step.async
 		for _, node := range step.block.Nodes {
-			if deferred, ok := node.(*ast.DeferStmt); ok {
-				// Evaluate the function and arguments at registration, but
-				// execute the call only while unwinding a reachable exit.
-				c.walkCallInputs(deferred.Call, &current)
-				step.defers = append(step.defers, deferred.Call)
-				hasDefers = true
-				continue
-			}
-			if assign, ok := node.(*ast.AssignStmt); ok && selectAssignments[assign] {
-				for _, rhs := range assign.Rhs {
-					c.walk(rhs, &current)
-				}
-				continue
-			}
-			if step.block.Kind == cfg.KindSelectCaseBody {
-				clause := step.block.Stmt.(*ast.CommClause)
-				if assign, ok := clause.Comm.(*ast.AssignStmt); ok && node == assign.Lhs[0] {
-					for _, lhs := range assign.Lhs {
-						c.walk(lhs, &current)
+			func() {
+				if deferred, ok := node.(*ast.DeferStmt); ok {
+					// Evaluate the function and arguments at registration, but
+					// execute the call only while unwinding a reachable exit.
+					c.walkCallInputs(deferred.Call, &current)
+					if current.store.exit.continues() {
+						function, args := c.argument(deferred.Call.Fun, current), c.arguments(deferred.Call.Args, current)
+						step.defers = append(step.defers, deferredCall{call: deferred.Call, bindings: current, function: function, args: args})
+						deferValues = append(deferValues, function)
+						deferValues = append(deferValues, args...)
+						hasDefers = true
 					}
-					continue
+					return
 				}
+				if assign, ok := node.(*ast.AssignStmt); ok && selectAssignments[assign] {
+					for _, rhs := range assign.Rhs {
+						c.walk(rhs, &current)
+					}
+					return
+				}
+				if step.block.Kind == cfg.KindSelectCaseBody {
+					clause := step.block.Stmt.(*ast.CommClause)
+					if assign, ok := clause.Comm.(*ast.AssignStmt); ok && node == assign.Lhs[0] {
+						for _, lhs := range assign.Lhs {
+							c.walk(lhs, &current)
+						}
+						binding, _ := bindingOf(assign)
+						c.bindValues(binding, &current)
+						return
+					}
+				}
+				c.walk(node, &current)
+			}()
+			if current.store.exit != returnsNormally {
+				recordExit(step, current)
+				if !current.store.exit.continues() {
+					break
+				}
+				current.store.exit = returnsNormally
 			}
-			c.walk(node, &current)
 		}
 		step.out = current.async
-		step.exit = step.block.Return() != nil
-		if !step.exit && len(step.block.Succs) == 0 && len(step.block.Nodes) > 0 {
+		step.output = current
+		step.exit = current.store.exit.continues() && step.block.Return() != nil
+		if current.store.exit.continues() && !step.exit && len(step.block.Succs) == 0 && len(step.block.Nodes) > 0 {
 			if stmt, ok := step.block.Nodes[len(step.block.Nodes)-1].(*ast.ExprStmt); ok {
 				if call, ok := ast.Unparen(stmt.X).(*ast.CallExpr); ok {
 					_, step.exit = c.flowTermination(call)
@@ -118,11 +223,25 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 		if step.exit {
 			exits = append(exits, step)
 		}
-		for _, successor := range c.flowSuccessorsIn(step.block, initial) {
-			key := point{successor, current.async}
+		if !current.store.exit.continues() {
+			continue
+		}
+		for _, successor := range c.flowSuccessorsIn(step.block, current, predicates) {
+			incoming := converge(successor, current)
+			key := point{successor, incoming.async, argumentBindingsKey(incoming.tests, incoming.values, incoming.store) + incoming.store.cleanupKey()}
 			next := steps[key]
 			if next == nil {
-				next = &flowStep{block: successor, async: current.async}
+				if len(queue) >= flowStateBudget {
+					truncated = true
+					continue
+				}
+				// converge already owns refreshed bindings and, at a cycle
+				// header, a widened store. Copy only the remaining shared maps.
+				incoming.references = maps.Clone(incoming.references)
+				if !headers[successor.Index] {
+					incoming.store = incoming.store.clone()
+				}
+				next = &flowStep{block: successor, async: incoming.async, input: incoming}
 				steps[key] = next
 				queue = append(queue, next)
 			}
@@ -130,9 +249,27 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 		}
 	}
 	result := false
+	for _, store := range aborted {
+		store.release(initial.frame, before)
+	}
+	returns := append([]*valueStore{}, aborted...)
+	complete := func(store *valueStore) {
+		c.finishCleanup(initial.finishing, store)
+		store.release(initial.frame, before)
+		returns = append(returns, store)
+	}
 	if !hasDefers {
 		for _, exit := range exits {
 			result = result || exit.out
+			complete(exit.output.store)
+		}
+		if joined := joinValueStores(returns); joined != nil {
+			callerStore.replace(joined)
+		} else {
+			callerStore.exit = blocksForever
+		}
+		if truncated {
+			callerStore.exit |= exitUnknown
 		}
 		return result
 	}
@@ -143,19 +280,28 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 	type unwind struct {
 		step  *flowStep
 		async bool
+		exit  *flowStep
+		store *valueStore
 	}
 	var pending []unwind
 	for _, exit := range exits {
-		pending = append(pending, unwind{exit, exit.out})
+		pending = append(pending, unwind{exit, exit.out, exit, exit.output.store})
 	}
-	seen := make(map[unwind]bool)
-	for head := 0; head < len(pending); head++ {
+	type unwindKey struct {
+		step, exit *flowStep
+		async      bool
+		store      string
+	}
+	seen := make(map[unwindKey]bool)
+	for head := 0; head < len(pending) && head < 4*flowStateBudget; head++ {
 		item := pending[head]
-		if seen[item] {
+		key := unwindKey{item.step, item.exit, item.async, item.store.effectKey(deferValues)}
+		if seen[key] {
 			continue
 		}
-		seen[item] = true
+		seen[key] = true
 		current := initial
+		current.store = item.store.clone()
 		current.async = item.async
 		// Unknown loop bounds may invent extra registrations in the CFG.
 		// Keep misuse checks and async effects, but do not base a sleep
@@ -163,8 +309,29 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 		current.suppressSleep = current.suppressSleep || cyclicDefers || hasGoto
 		processExit := false
 		for i := len(item.step.defers) - 1; i >= 0; i-- {
-			call := item.step.defers[i]
-			c.call(call, &current)
+			deferred := item.step.defers[i]
+			call := deferred.call
+			invocation := deferred.bindings
+			invocation.store = current.store
+			parentExit := current.store.exit
+			parentRecovered := current.store.recovered
+			current.store.recovered = false
+			invocation.recoverable = parentExit&panics != 0
+			invocation.async, invocation.suppressSleep = current.async, current.suppressSleep
+			invocation.async = c.invokeArgument(deferred.function, invocation, deferred.args, nil, call, call.Ellipsis.IsValid()) || invocation.async
+			current.async = invocation.async
+			current.store.exit = deferredExit(parentExit, current.store.exit, current.store.recovered)
+			current.store.recovered = parentRecovered
+			if exit := current.store.exit & (exitsProcess | blocksForever); exit != 0 {
+				path := current.store.clone()
+				path.exit = exit
+				returns = append(returns, path)
+				current.store.exit &^= exitsProcess | blocksForever
+				if current.store.exit == 0 {
+					processExit = true
+					break
+				}
+			}
 			if stops, defers := c.flowTermination(call); stops && !defers {
 				processExit = true
 				break
@@ -173,12 +340,21 @@ func (c *checker) flowBody(body *ast.BlockStmt, initial state) bool {
 		if processExit {
 			continue
 		}
-		if item.step == entry {
+		if item.step.entry {
 			result = result || current.async
+			complete(current.store)
 		}
 		for _, predecessor := range item.step.predecessors {
-			pending = append(pending, unwind{predecessor, current.async})
+			pending = append(pending, unwind{predecessor, current.async, item.exit, current.store})
 		}
+	}
+	if joined := joinValueStores(returns); joined != nil {
+		callerStore.replace(joined)
+	} else {
+		callerStore.exit = blocksForever
+	}
+	if truncated {
+		callerStore.exit |= exitUnknown
 	}
 	return result
 }
@@ -232,7 +408,12 @@ func (c *checker) flowRanges(graph *cfg.CFG) map[*ast.RangeStmt]bool {
 		}
 		block.Nodes = filtered
 		if inputs := iterationInputs[block]; len(inputs) != 0 {
-			block.Nodes = append(inputs, block.Nodes...)
+			binding := &ast.AssignStmt{Tok: token.ASSIGN}
+			for _, input := range inputs {
+				binding.Lhs = append(binding.Lhs, input.(ast.Expr))
+				binding.Rhs = append(binding.Rhs, &ast.BadExpr{})
+			}
+			block.Nodes = append([]ast.Node{binding}, block.Nodes...)
 		}
 		for i, successor := range block.Succs {
 			exit, ok := single[successor]
@@ -245,12 +426,32 @@ func (c *checker) flowRanges(graph *cfg.CFG) map[*ast.RangeStmt]bool {
 }
 
 func (c *checker) flowSuccessors(block *cfg.Block) []*cfg.Block {
-	return c.flowSuccessorsIn(block, state{})
+	return c.flowSuccessorsIn(block, state{}, nil)
 }
 
-func (c *checker) flowSuccessorsIn(block *cfg.Block, s state) []*cfg.Block {
+func (c *checker) flowSuccessorsIn(block *cfg.Block, s state, predicates map[*cfg.Block]flowPredicate) []*cfg.Block {
+	predicate, known := predicates[block]
+	if !known {
+		predicate = flowPredicate{Kind: 'b', Left: flowCondition(block)}
+	}
+	if predicate.Left != nil || predicate.Right != nil {
+		if value := c.predicateValue(predicate, s); value != 0 {
+			if value == 3 {
+				return nil
+			}
+			if value == 2 {
+				return block.Succs[:1]
+			}
+			return block.Succs[1:]
+		}
+	}
+	return block.Succs
+}
+
+// go/cfg orders true and false successors for if and for conditions.
+func flowCondition(block *cfg.Block) ast.Expr {
 	if len(block.Succs) != 2 || len(block.Nodes) == 0 {
-		return block.Succs
+		return nil
 	}
 	var condition ast.Expr
 	switch stmt := block.Succs[0].Stmt.(type) {
@@ -264,47 +465,24 @@ func (c *checker) flowSuccessorsIn(block *cfg.Block, s state) []*cfg.Block {
 		}
 	}
 	if condition != nil && block.Nodes[len(block.Nodes)-1] == condition {
-		if value := c.booleanValue(condition, s); value != 0 {
-			if value == 2 {
-				return block.Succs[:1]
-			}
-			return block.Succs[1:]
-		}
+		return condition
 	}
-	return block.Succs
+	return nil
 }
 
 // Recognize direct calls that stop the current goroutine. The second result
 // distinguishes panic/Goexit (which run defers) from process exit.
 func (c *checker) flowTermination(call *ast.CallExpr) (stops, defers bool) {
-	if id, ok := c.resolve(call.Fun).(*ast.Ident); ok {
-		if builtin, ok := c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && builtin.Name() == "panic" {
-			return true, true
-		}
-	}
-	fn := c.object(call.Fun)
-	if fn == nil || fn.Pkg() == nil {
-		return false, false
-	}
-	switch fn.Pkg().Path() {
-	case "runtime":
-		return fn.Name() == "Goexit", fn.Name() == "Goexit"
-	case "os":
-		return fn.Name() == "Exit", false
-	case "log":
-		return fn.Name() == "Fatal" || fn.Name() == "Fatalf" || fn.Name() == "Fatalln", false
-	case "testing":
-		switch fn.Name() {
-		case "Fatal", "Fatalf", "FailNow", "Skip", "Skipf", "SkipNow":
-			return true, true
-		}
-	}
-	return false, false
+	exit := c.callExit(call)
+	return exit != 0, exit.unwinds()
 }
 
 func (c *checker) walkCallInputs(call *ast.CallExpr, s *state) {
 	c.walk(call.Fun, s)
 	for _, arg := range call.Args {
+		if !s.store.exit.continues() {
+			return
+		}
 		c.walk(arg, s)
 	}
 }
@@ -313,6 +491,24 @@ func (c *checker) walkCallInputs(call *ast.CallExpr, s *state) {
 // bodies use flowBody so branches, returns and defers retain execution order.
 func (c *checker) walk(node ast.Node, s *state) {
 	ast.Inspect(node, func(node ast.Node) bool {
+		if s.store != nil && !s.store.exit.continues() {
+			return false
+		}
+		if expr, ok := node.(ast.Expr); ok && c.unevaluated(expr) {
+			return false
+		}
+		if binding, ok := bindingOf(node); ok {
+			for _, lhs := range binding.Left {
+				c.walk(lhs, s)
+			}
+			for _, rhs := range binding.Right {
+				c.walk(rhs, s)
+			}
+			if s.store.exit.continues() {
+				c.bindValues(binding, s)
+			}
+			return false
+		}
 		switch n := node.(type) {
 		case *ast.FuncLit:
 			return false
@@ -328,9 +524,15 @@ func (c *checker) walk(node ast.Node, s *state) {
 		case *ast.GoStmt:
 			c.walkCallInputs(n.Call, s)
 			s.async = true
+			value := concurrentValue(c.argument(n.Call.Fun, *s), s.store)
+			args := c.arguments(n.Call.Args, *s)
+			for i := range args {
+				args[i] = concurrentValue(args[i], s.store)
+			}
 			worker := *s
+			worker.store = s.store.clone()
 			worker.background = true
-			c.call(n.Call, &worker)
+			c.invokeArgument(value, worker, args, nil, n.Call, n.Call.Ellipsis.IsValid())
 			return false
 		case *ast.CallExpr:
 			c.walkCallInputs(n, s)

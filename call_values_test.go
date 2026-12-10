@@ -9,3 +9,7 @@ import (
 func TestCallArguments(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), New(nil), "callvalues")
 }
+
+func TestTestingEntryNames(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), New(nil), "entrynames")
+}

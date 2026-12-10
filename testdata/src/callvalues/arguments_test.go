@@ -175,8 +175,14 @@ func TestImportedPrefix(t *testing.T) {
 	helper.ZeroDeclaration()        // want "ST001:"
 	helper.PrefixBeforeAssignment() // want "ST001:"
 	helper.BranchLoop(true)         // want "ST001:"
-	helper.LoopBeforeSuffix(false)  // want "ST001:"
-	helper.DeferredBranch(false)    // want "ST001:"
+}
+
+func TestImportedLoopSuffix(t *testing.T) {
+	helper.LoopBeforeSuffix(false) // want "ST001:"
+}
+
+func TestImportedDeferredBranch(t *testing.T) {
+	helper.DeferredBranch(false) // want "ST001:"
 }
 
 func TestImportedPrefixSafe(t *testing.T) {
@@ -198,4 +204,40 @@ func TestImportedUnknownTail(t *testing.T) {
 	helper.LoopBeforeSuffix(true)
 	helper.DeferredBeforeLoop()
 	helper.DeferredBranch(true)
+}
+
+func TestImportedControlFlow(t *testing.T) {
+	helper.RangeCallback(
+		synctest.Wait, // want "ST001:"
+	)
+	helper.BreakingLoop(
+		synctest.Wait, // want "ST001:"
+	)
+	helper.ConditionalLoop(true,
+		synctest.Wait, // want "ST001:"
+	)
+	helper.DeferredRange(
+		synctest.Wait, // want "ST001:"
+	)
+	helper.DeferredPanic() // want "ST001:"
+}
+
+func TestImportedLoopSafe(t *testing.T) {
+	helper.ZeroRange(synctest.Wait)
+	helper.BreakRange(synctest.Wait)
+	helper.ContinueRange(synctest.Wait)
+	helper.ReturnRange(synctest.Wait)
+	helper.ConditionalLoop(false, synctest.Wait)
+}
+
+// Analysis-only paths: neither the suffix nor deferred callbacks can run.
+func TestImportedInfinite(t *testing.T) {
+	helper.ContinuingLoop(synctest.Wait)
+	helper.DeferredInfinite(synctest.Wait)
+}
+
+// Analysis only: process exit prevents the older deferred Wait from running.
+func TestImportedProcessExit(t *testing.T) {
+	helper.ProcessExit()
+	helper.DeferredProcessExit()
 }

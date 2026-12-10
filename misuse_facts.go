@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/cfg"
 )
 
 // Misuse facts describe bounded helper protocols, independently of the more
@@ -24,36 +25,61 @@ const (
 func (*misuseFact) AFact() {}
 
 type misuseProgram struct {
-	Steps []misuseInstruction
-	Size  int
+	Blocks   []misuseBlock
+	Params   []byte
+	Cells    []int // mutable locals shared with a closure; other slots stay in the CFG bindings
+	Variadic bool
+	Size     int
+}
+
+// Control flow is serialized from the same CFG used for local checks. A block
+// contains only evaluation effects; branches, loops and returns are graph edges.
+type misuseBlock struct {
+	Steps      []misuseInstruction
+	Condition  *misuseExpression
+	Successors []int
+	Exit       bool // a reachable return, panic or Goexit runs pending defers
 }
 
 type misuseInstruction struct {
-	Kind byte // e: expression, i: if, r: return, a: immutable binding, d: defer, g: go, x: unknown continuation
-	Slot int
-	Expr *misuseExpression
-	Then []misuseInstruction
-	Else []misuseInstruction
+	Kind     byte // e: expression, a: parallel binding, d: defer, g: go, x: unresolved effect
+	Expr     *misuseExpression
+	Values   []*misuseExpression
+	Bindings []misuseBinding
 }
 
+type misuseBinding struct{ Slot, Value int }
+
 type misuseExpression struct {
-	Kind     byte // ?: unknown, b: bool, p: input, v: function, c: call, !/&/|/=/~: bool operations
-	Boolean  byte
-	Input    int // -1: receiver; -2 and below: captures and local bindings
-	Left     *misuseExpression
-	Right    *misuseExpression
-	Args     []*misuseExpression
-	Target   *misuseTarget
-	Receiver *misuseExpression
-	Captures []*misuseExpression
+	Kind       byte // ?: unknown, s: scalar, p: input, v: function, c: call, q: effects, u/o: operators, t: conversion, B: builtin, C: collection, r: range
+	Exit       callExit
+	Scalar     scalar
+	Op         token.Token
+	Type       scalarType
+	Identity   bool
+	Builtin    string
+	Collection *collection
+	Spread     bool
+	Input      int // -1: receiver; -2 and below: captures and local bindings
+	Left       *misuseExpression
+	Right      *misuseExpression
+	Args       []*misuseExpression
+	Target     *misuseTarget
+	Receiver   *misuseExpression
+	Captures   []*misuseExpression
+	Reference  bool
+	Writable   bool
 }
 
 type misuseTarget struct {
-	Package    string
-	Name       string
-	Testing    bool
-	Expression bool // unbound method expression; receiver is the first argument
-	Program    *misuseProgram
+	Package      string
+	Name         string
+	Testing      bool
+	Expression   bool // unbound method expression; receiver is the first argument
+	Program      *misuseProgram
+	TypeArgs     []scalarType
+	CaptureTypes bool
+	Exit         callExit
 }
 
 func newMisuseFactsAnalyzer(enabled func() bool) *analysis.Analyzer {
@@ -95,7 +121,7 @@ func newMisuseFactsAnalyzer(enabled func() bool) *analysis.Analyzer {
 			for _, fn := range functions {
 				left := misuseSummaryBudget
 				program, _ := builder.function(fn, c.functions[fn], nil, &left)
-				if program != nil && misuseRelevant(program.Steps) {
+				if program != nil && misuseRelevant(program) {
 					pass.ExportObjectFact(fn, &misuseFact{Program: program})
 				}
 			}
@@ -109,15 +135,15 @@ func (c *checker) misuseTarget(expr ast.Expr) (*misuseTarget, ast.Expr) {
 	if fn == nil || fn.Pkg() == nil {
 		return nil, nil
 	}
-	target := &misuseTarget{Package: fn.Pkg().Path(), Name: fn.Name(), Program: c.misuseFacts[fn.Origin()]}
+	target := &misuseTarget{Package: fn.Pkg().Path(), Name: fn.Name(), Program: c.misuseFacts[fn.Origin()], TypeArgs: c.typeArguments(expr), Exit: functionExit(fn)}
 	sig := fn.Type().(*types.Signature)
-	target.Testing = sig.Recv() != nil && isTestingT(sig.Recv().Type())
+	target.Testing = sig.Recv() != nil && isTestingOwner(sig.Recv().Type())
 	var receiver ast.Expr
 	if selector, ok := c.resolve(expr).(*ast.SelectorExpr); ok {
 		if selection := c.pass.TypesInfo.Selections[selector]; selection != nil {
 			// Cleanup and several other T methods are promoted from the
 			// unexported testing.common; ownership belongs to the selected T.
-			target.Testing = isTestingT(selection.Recv())
+			target.Testing = isTestingOwner(selection.Recv())
 			target.Expression = selection.Kind() == types.MethodExpr
 			if !target.Expression {
 				receiver = selector.X
@@ -145,7 +171,7 @@ func (b misuseBuilder) function(fn *types.Func, body function, outer map[types.O
 	var captures []*misuseExpression
 	var ordered []types.Object
 	for obj := range outer {
-		if scope := obj.Parent(); scope != nil && scope.Contains(body.body.Pos()) {
+		if scope := obj.Parent(); scope != nil && scope.Contains(body.body.Pos()) && b.c.captures[body.body][obj] {
 			ordered = append(ordered, obj)
 		}
 	}
@@ -153,11 +179,11 @@ func (b misuseBuilder) function(fn *types.Func, body function, outer map[types.O
 	for _, obj := range ordered {
 		b.inputs[obj] = b.slot
 		b.slot--
-		captures = append(captures, &misuseExpression{Kind: 'p', Input: outer[obj]})
+		captures = append(captures, &misuseExpression{Kind: 'p', Input: outer[obj], Reference: b.c.capturedCells[obj], Writable: b.c.capturedWrites[obj]})
 	}
 	if fn != nil {
 		sig := fn.Type().(*types.Signature)
-		if receiver := sig.Recv(); receiver != nil && !b.c.assigned[receiver] {
+		if receiver := sig.Recv(); receiver != nil && b.c.trackValue(receiver) {
 			b.inputs[receiver] = -1
 		}
 	}
@@ -166,7 +192,7 @@ func (b misuseBuilder) function(fn *types.Func, body function, outer map[types.O
 		for _, field := range body.params.List {
 			for _, name := range field.Names {
 				obj := b.c.pass.TypesInfo.Defs[name]
-				if !b.c.assigned[obj] {
+				if b.c.trackValue(obj) {
 					b.inputs[obj] = index
 				}
 				index++
@@ -174,98 +200,109 @@ func (b misuseBuilder) function(fn *types.Func, body function, outer map[types.O
 		}
 	}
 	before := *left
-	steps := b.statements(body.body.List)
-	return &misuseProgram{Steps: steps, Size: before - *left}, captures
+	program := b.graph(body.body)
+	for obj, slot := range b.inputs {
+		if b.c.capturedCells[obj] {
+			program.Cells = append(program.Cells, slot)
+		}
+	}
+	sort.Ints(program.Cells)
+	if body.params != nil {
+		for _, field := range body.params.List {
+			_, program.Variadic = field.Type.(*ast.Ellipsis)
+			for _, name := range field.Names {
+				program.Params = append(program.Params, collectionKind(b.c.pass.TypesInfo.Defs[name].Type()))
+			}
+		}
+	}
+	program.Size = before - *left
+	return program, captures
 }
 
-func (b *misuseBuilder) statements(statements []ast.Stmt) []misuseInstruction {
-	var steps []misuseInstruction
-	// An unsupported tail does not invalidate effects already reached. Stop
-	// this path explicitly: skipping the tail could invent calls after a loop
-	// or run defers even when the helper never returns.
-	stop := func() []misuseInstruction {
-		return append(steps, misuseInstruction{Kind: 'x'})
+func (b *misuseBuilder) graph(body *ast.BlockStmt) *misuseProgram {
+	graph, _, predicates := b.c.controlFlow(body)
+	program := new(misuseProgram)
+	blocks := []*cfg.Block{graph.Blocks[0]}
+	indices := map[*cfg.Block]int{blocks[0]: 0}
+	for head := 0; head < len(blocks); head++ {
+		block := blocks[head]
+		*b.left--
+		if *b.left < 0 {
+			program.Blocks = append(program.Blocks, misuseBlock{Steps: []misuseInstruction{{Kind: 'x'}}})
+			continue
+		}
+		nodes := block.Nodes
+		predicate, conditional := predicates[block]
+		result := misuseBlock{Steps: b.effects(nodes)}
+		stopped := len(result.Steps) > 0 && result.Steps[len(result.Steps)-1].Kind == 'x'
+		if !stopped {
+			if conditional {
+				// Nodes evaluate effects once; the edge predicate reads values only.
+				result.Condition = b.predicate(predicate)
+				if result.Condition == nil || *b.left < 0 {
+					result.Steps = append(result.Steps, misuseInstruction{Kind: 'x'})
+					stopped = true
+				}
+			}
+		}
+		if !stopped {
+			result.Exit = block.Return() != nil
+			if len(block.Succs) == 0 && len(block.Nodes) > 0 {
+				if stmt, ok := block.Nodes[len(block.Nodes)-1].(*ast.ExprStmt); ok {
+					if call, ok := ast.Unparen(stmt.X).(*ast.CallExpr); ok {
+						_, result.Exit = b.c.flowTermination(call)
+					}
+				}
+			}
+			for _, successor := range block.Succs {
+				index, exists := indices[successor]
+				if !exists {
+					index = len(blocks)
+					indices[successor] = index
+					blocks = append(blocks, successor)
+				}
+				result.Successors = append(result.Successors, index)
+			}
+		}
+		program.Blocks = append(program.Blocks, result)
 	}
-	for _, statement := range statements {
+	return program
+}
+
+func (b *misuseBuilder) effects(nodes []ast.Node) []misuseInstruction {
+	var steps []misuseInstruction
+	stop := func() []misuseInstruction { return append(steps, misuseInstruction{Kind: 'x'}) }
+	for _, node := range nodes {
 		*b.left--
 		if *b.left < 0 {
 			return stop()
 		}
-		var step misuseInstruction
-		switch stmt := statement.(type) {
-		case *ast.EmptyStmt:
-			continue
-		case *ast.BlockStmt:
-			nested := b.statements(stmt.List)
-			steps = append(steps, nested...)
-			continue
-		case *ast.ExprStmt:
-			step.Kind, step.Expr = 'e', b.expression(stmt.X)
-		case *ast.ReturnStmt:
-			step.Kind = 'r'
-			if len(stmt.Results) > 1 {
+		if binding, ok := bindingOf(node); ok {
+			step, ok := b.binding(binding)
+			if !ok || *b.left < 0 {
 				return stop()
 			}
-			if len(stmt.Results) == 1 {
-				step.Expr = b.expression(stmt.Results[0])
-			}
+			steps = append(steps, step)
+			continue
+		}
+		step := misuseInstruction{Kind: 'e'}
+		switch stmt := node.(type) {
+		case *ast.ExprStmt:
+			step.Expr = b.expression(stmt.X)
+		case *ast.ReturnStmt:
+			step.Expr = b.sequence(stmt.Results)
 		case *ast.GoStmt:
 			step.Kind, step.Expr = 'g', b.expression(stmt.Call)
 		case *ast.DeferStmt:
 			step.Kind, step.Expr = 'd', b.expression(stmt.Call)
-		case *ast.AssignStmt:
-			if len(stmt.Lhs) != 1 || len(stmt.Rhs) != 1 {
-				return stop()
-			}
-			var ok bool
-			step, ok = b.binding(stmt.Lhs[0], stmt.Rhs[0])
-			if !ok {
-				return stop()
-			}
-		case *ast.DeclStmt:
-			decl, ok := stmt.Decl.(*ast.GenDecl)
-			if !ok || decl.Tok != token.VAR || len(decl.Specs) != 1 {
-				return stop()
-			}
-			spec := decl.Specs[0].(*ast.ValueSpec)
-			if len(spec.Names) != 1 || len(spec.Values) > 1 {
-				return stop()
-			}
-			if len(spec.Values) == 0 {
-				// A zero-value declaration has no initializer effects. Keep an
-				// immutable bool's false value; other or mutated values stay unknown.
-				id := spec.Names[0]
-				obj := b.c.pass.TypesInfo.Defs[id]
-				if b.c.assignments[obj] != 1 || id.Name == "_" {
-					continue
-				}
-				step.Kind, step.Slot = 'a', b.slot
-				step.Expr = &misuseExpression{Kind: '?'}
-				if basic, ok := obj.Type().Underlying().(*types.Basic); ok && basic.Info()&types.IsBoolean != 0 {
-					step.Expr.Kind, step.Expr.Boolean = 'b', 1
-				}
-				b.inputs[obj] = b.slot
-				b.slot--
-				break
-			}
-			step, ok = b.binding(spec.Names[0], spec.Values[0])
-			if !ok {
-				return stop()
-			}
-		case *ast.IfStmt:
-			if stmt.Init != nil {
-				initial := b.statements([]ast.Stmt{stmt.Init})
-				steps = append(steps, initial...)
-			}
-			step.Kind, step.Expr = 'i', b.expression(stmt.Cond)
-			step.Then = b.statements(stmt.Body.List)
-			if stmt.Else != nil {
-				step.Else = b.statements([]ast.Stmt{stmt.Else})
-			}
+		case *ast.SendStmt:
+			step.Expr = b.sequence([]ast.Expr{stmt.Chan, stmt.Value})
+		case ast.Expr:
+			step.Expr = b.expression(stmt)
 		default:
 			return stop()
 		}
-		if step.Expr == nil && step.Kind != 'r' || *b.left < 0 {
+		if step.Expr == nil || *b.left < 0 {
 			return stop()
 		}
 		steps = append(steps, step)
@@ -273,31 +310,95 @@ func (b *misuseBuilder) statements(statements []ast.Stmt) []misuseInstruction {
 	return steps
 }
 
-func (b *misuseBuilder) binding(lhs, rhs ast.Expr) (misuseInstruction, bool) {
-	step := misuseInstruction{Kind: 'a', Expr: b.expression(rhs)}
-	id, ok := lhs.(*ast.Ident)
-	if !ok || step.Expr == nil {
-		return step, false
+// A value can be unknown while its evaluated children still have known effects.
+// Keeping these separate avoids ending a helper at make(chan T, n), indexing or
+// arithmetic, without pretending that the resulting value is a known callback.
+func (b *misuseBuilder) sequence(expressions []ast.Expr) *misuseExpression {
+	result := &misuseExpression{Kind: 'q'}
+	for _, expression := range expressions {
+		value := b.expression(expression)
+		if value == nil {
+			return nil
+		}
+		result.Args = append(result.Args, value)
 	}
-	if id.Name == "_" {
-		step.Kind = 'e'
-		return step, true
+	return result
+}
+
+func (b *misuseBuilder) binding(binding valueBinding) (misuseInstruction, bool) {
+	step := misuseInstruction{Kind: 'a'}
+	// LHS indexing/dereference effects precede the RHS evaluations.
+	for _, lhs := range binding.Left {
+		if _, simple := ast.Unparen(lhs).(*ast.Ident); !simple {
+			value := b.expression(lhs)
+			if value == nil {
+				return step, false
+			}
+			step.Values = append(step.Values, value)
+		}
 	}
-	obj := b.c.pass.TypesInfo.ObjectOf(id)
-	if b.c.assignments[obj] != 1 {
-		return step, false
+	base := len(step.Values)
+	if binding.Zero {
+		for _, lhs := range binding.Left {
+			value := zeroArgument(b.c.pass.TypesInfo.TypeOf(lhs), b.c.pass.TypesSizes)
+			step.Values = append(step.Values, &misuseExpression{Kind: 's', Scalar: value.scalar, Collection: value.collection})
+		}
+	} else {
+		for _, rhs := range binding.Right {
+			value := b.expression(rhs)
+			if value == nil {
+				return step, false
+			}
+			step.Values = append(step.Values, value)
+		}
 	}
-	step.Slot, b.inputs[obj] = b.slot, b.slot
-	b.slot--
+	if binding.Op != token.ILLEGAL {
+		left := b.expression(binding.Left[0])
+		if left == nil {
+			return step, false
+		}
+		step.Values[base] = &misuseExpression{Kind: 'o', Op: binding.Op, Type: scalarTypeOf(b.c.pass.TypesInfo.TypeOf(binding.Left[0]), b.c.pass.TypesSizes), Left: left, Right: step.Values[base]}
+	}
+	for i, lhs := range binding.Left {
+		id, ok := ast.Unparen(lhs).(*ast.Ident)
+		if !ok || id.Name == "_" {
+			continue
+		}
+		obj := b.c.pass.TypesInfo.ObjectOf(id)
+		if !b.c.trackValue(obj) {
+			continue
+		}
+		slot, exists := b.inputs[obj]
+		if !exists {
+			slot = b.slot
+			b.slot--
+			b.inputs[obj] = slot
+		}
+		value := -1
+		if binding.Zero || len(binding.Left) == len(binding.Right) {
+			value = base + i
+		}
+		step.Bindings = append(step.Bindings, misuseBinding{slot, value})
+	}
 	return step, true
 }
 
 func (b *misuseBuilder) expression(expr ast.Expr) *misuseExpression {
+	return b.expressionMode(expr, true)
+}
+
+func (b *misuseBuilder) expressionMode(expr ast.Expr, effects bool) *misuseExpression {
 	*b.left--
 	if *b.left < 0 {
 		return nil
 	}
 	expr = ast.Unparen(expr)
+	if b.c.pass.TypesInfo.Types[expr].IsNil() {
+		return &misuseExpression{Kind: 's', Collection: &collection{Kind: 'n', Nil: true, Length: integerScalar(0), Capacity: integerScalar(0)}}
+	}
+	if b.c.pass.TypesInfo.Types[expr].IsType() {
+		return &misuseExpression{Kind: '?'}
+	}
 	if id, ok := expr.(*ast.Ident); ok {
 		if index, known := b.inputs[b.c.pass.TypesInfo.ObjectOf(id)]; known {
 			return &misuseExpression{Kind: 'p', Input: index}
@@ -309,19 +410,84 @@ func (b *misuseBuilder) expression(expr ast.Expr) *misuseExpression {
 			return &misuseExpression{Kind: 'p', Input: index}
 		}
 	}
-	if value := b.c.pass.TypesInfo.Types[expr].Value; value != nil && value.Kind() == constant.Bool {
-		boolean := byte(1)
-		if constant.BoolVal(value) {
-			boolean = 2
-		}
-		return &misuseExpression{Kind: 'b', Boolean: boolean}
+	typ := scalarTypeOf(b.c.pass.TypesInfo.TypeOf(expr), b.c.pass.TypesSizes)
+	if value := b.c.pass.TypesInfo.Types[expr].Value; value != nil {
+		return &misuseExpression{Kind: 's', Scalar: scalarOf(value), Type: typ}
 	}
-	switch expr := expr.(type) {
-	case *ast.CallExpr:
-		if stops, _ := b.c.flowTermination(expr); stops {
-			return nil
+	if b.c.unevaluated(expr) {
+		return &misuseExpression{Kind: '?'}
+	}
+	if effects {
+		if target, receiver := b.c.misuseTarget(expr); target != nil {
+			if local, ok := b.c.functions[b.c.object(expr).Origin()]; ok {
+				target.Program, _ = b.function(b.c.object(expr), local, nil, b.left)
+			} else if target.Program != nil {
+				*b.left -= target.Program.Size
+			}
+			result := &misuseExpression{Kind: 'v', Target: target}
+			if receiver != nil {
+				result.Receiver = b.expression(receiver)
+				if result.Receiver == nil {
+					return nil
+				}
+			}
+			return result
 		}
-		result := &misuseExpression{Kind: 'c', Left: b.expression(expr.Fun)}
+	}
+	child := func(value ast.Expr) *misuseExpression { return b.expressionMode(value, effects) }
+	switch expr := expr.(type) {
+	case *ast.BadExpr:
+		return &misuseExpression{Kind: '?'}
+	case *ast.BasicLit:
+		return &misuseExpression{Kind: 's', Scalar: scalarOf(constant.MakeFromLiteral(expr.Value, expr.Kind, 0))}
+	case *ast.CallExpr:
+		if len(expr.Args) == 1 && b.c.pass.TypesInfo.Types[expr.Fun].IsType() {
+			identity := valueIdentityConversion(b.c.pass.TypesInfo.TypeOf(expr))
+			value := child(expr.Args[0])
+			if value == nil {
+				return nil
+			}
+			return &misuseExpression{Kind: 't', Left: value, Type: typ, Identity: identity}
+		}
+		if id, ok := ast.Unparen(expr.Fun).(*ast.Ident); ok {
+			if builtin, ok := b.c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && builtin.Name() == "recover" {
+				if effects {
+					return &misuseExpression{Kind: 'R'}
+				}
+				return &misuseExpression{Kind: '?'}
+			}
+			if builtin, ok := b.c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && builtin.Name() == "make" && collectionKind(b.c.pass.TypesInfo.TypeOf(expr)) == 's' && len(expr.Args) >= 2 {
+				values := make([]*misuseExpression, len(expr.Args)-1)
+				for i, arg := range expr.Args[1:] {
+					values[i] = child(arg)
+					if values[i] == nil {
+						return nil
+					}
+				}
+				return &misuseExpression{Kind: 'C', Builtin: "make", Args: values}
+			}
+			if builtin, ok := b.c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && scalarBuiltinName(builtin.Name()) {
+				values := make([]*misuseExpression, len(expr.Args))
+				for i, arg := range expr.Args {
+					values[i] = child(arg)
+					if values[i] == nil {
+						return nil
+					}
+				}
+				if len(expr.Args) == 1 && (builtin.Name() == "len" || builtin.Name() == "cap") {
+					if length, known := arrayRangeSize(b.c.pass.TypesInfo.TypeOf(expr.Args[0])); known {
+						return &misuseExpression{Kind: 'k', Left: values[0], Scalar: scalarOf(constant.MakeInt64(length))}
+					}
+				}
+				return &misuseExpression{Kind: 'B', Builtin: builtin.Name(), Args: values, Type: typ}
+			}
+		}
+
+		if !effects {
+			return &misuseExpression{Kind: '?'}
+		}
+		result := &misuseExpression{Kind: 'c', Left: b.expression(expr.Fun), Spread: expr.Ellipsis.IsValid()}
+		result.Exit = b.c.callExit(expr)
 		if result.Left == nil {
 			return nil
 		}
@@ -334,65 +500,99 @@ func (b *misuseBuilder) expression(expr ast.Expr) *misuseExpression {
 		}
 		return result
 	case *ast.FuncLit:
+		if !effects {
+			return &misuseExpression{Kind: '?'}
+		}
 		program, captures := b.function(nil, function{expr.Body, expr.Type.Params}, b.inputs, b.left)
 		if program == nil {
 			return nil
 		}
-		return &misuseExpression{Kind: 'v', Target: &misuseTarget{Program: program}, Captures: captures}
+		return &misuseExpression{Kind: 'v', Target: &misuseTarget{Program: program, CaptureTypes: true}, Captures: captures}
 	case *ast.UnaryExpr:
-		if expr.Op == token.NOT {
-			left := b.expression(expr.X)
-			if left == nil {
+		if expr.Op == token.NOT || expr.Op == token.ADD || expr.Op == token.SUB || expr.Op == token.XOR {
+			value := child(expr.X)
+			if value == nil {
 				return nil
 			}
-			return &misuseExpression{Kind: '!', Left: left}
+			return &misuseExpression{Kind: 'u', Op: expr.Op, Type: typ, Left: value}
+		}
+		if effects {
+			return b.sequence([]ast.Expr{expr.X})
 		}
 	case *ast.BinaryExpr:
-		kind := map[token.Token]byte{token.LAND: '&', token.LOR: '|', token.EQL: '=', token.NEQ: '~'}[expr.Op]
-		if kind != 0 {
-			left, right := b.expression(expr.X), b.expression(expr.Y)
-			if left == nil || right == nil {
-				return nil
+		left, right := child(expr.X), child(expr.Y)
+		if left == nil || right == nil {
+			return nil
+		}
+		return &misuseExpression{Kind: 'o', Op: expr.Op, Type: typ, Left: left, Right: right}
+	case *ast.IndexExpr:
+		if effects {
+			return b.sequence([]ast.Expr{expr.X, expr.Index})
+		}
+	case *ast.SliceExpr:
+		if effects {
+			values := []ast.Expr{expr.X}
+			for _, index := range []ast.Expr{expr.Low, expr.High, expr.Max} {
+				if index != nil {
+					values = append(values, index)
+				}
 			}
-			return &misuseExpression{Kind: kind, Left: left, Right: right}
+			return b.sequence(values)
+		}
+	case *ast.StarExpr:
+		if effects {
+			return b.sequence([]ast.Expr{expr.X})
+		}
+	case *ast.SelectorExpr:
+		if effects {
+			return b.sequence([]ast.Expr{expr.X})
+		}
+	case *ast.CompositeLit:
+		if value, known := b.c.collectionValue(expr, state{}); known {
+			result := &misuseExpression{Kind: 's', Collection: value.collection}
+			if effects {
+				result.Kind = 'C'
+				result.Builtin = "literal"
+				for _, element := range expr.Elts {
+					arg := b.expression(element)
+					if arg == nil {
+						return nil
+					}
+					result.Args = append(result.Args, arg)
+				}
+			}
+			return result
+		}
+		if effects {
+			return b.sequence(expr.Elts)
+		}
+	case *ast.KeyValueExpr:
+		if effects {
+			return b.sequence([]ast.Expr{expr.Key, expr.Value})
 		}
 	}
-	if target, receiver := b.c.misuseTarget(expr); target != nil {
-		if local, ok := b.c.functions[b.c.object(expr).Origin()]; ok {
-			target.Program, _ = b.function(b.c.object(expr), local, nil, b.left)
-		} else if target.Program != nil {
-			*b.left -= target.Program.Size
-		}
-		result := &misuseExpression{Kind: 'v', Target: target}
-		if receiver != nil {
-			result.Receiver = b.expression(receiver)
-			if result.Receiver == nil {
-				return nil
-			}
-		}
-		return result
-	}
-	// Unsupported value expressions may contain calls. Refuse the protocol
-	// rather than silently omitting their execution or inventing a target.
-	if _, ok := expr.(*ast.Ident); ok {
+	if !effects {
 		return &misuseExpression{Kind: '?'}
 	}
-	if _, ok := expr.(*ast.BasicLit); ok {
+	if _, ok := expr.(*ast.Ident); ok {
 		return &misuseExpression{Kind: '?'}
 	}
 	return nil
 }
 
-func misuseRelevant(steps []misuseInstruction) bool {
+func misuseRelevant(program *misuseProgram) bool {
 	var expression func(*misuseExpression) bool
 	expression = func(expr *misuseExpression) bool {
 		if expr == nil {
 			return false
 		}
+		if expr.Exit != 0 || expr.Kind == 'R' {
+			return true
+		}
 		if expr.Kind == 'c' && expr.Left != nil && expr.Left.Kind == 'p' {
 			return true
 		}
-		if target := expr.Target; target != nil && (target.Package == "testing/synctest" || target.Testing || target.Program != nil && misuseRelevant(target.Program.Steps)) {
+		if target := expr.Target; target != nil && (target.Exit != 0 || target.Package == "testing/synctest" || target.Testing || target.Program != nil && misuseRelevant(target.Program)) {
 			return true
 		}
 		if expression(expr.Left) || expression(expr.Right) || expression(expr.Receiver) {
@@ -405,10 +605,48 @@ func misuseRelevant(steps []misuseInstruction) bool {
 		}
 		return false
 	}
-	for _, step := range steps {
-		if expression(step.Expr) || misuseRelevant(step.Then) || misuseRelevant(step.Else) {
+	for _, block := range program.Blocks {
+		if expression(block.Condition) {
 			return true
+		}
+		for _, step := range block.Steps {
+			if expression(step.Expr) {
+				return true
+			}
+			for _, value := range step.Values {
+				if expression(value) {
+					return true
+				}
+			}
 		}
 	}
 	return false
+}
+
+func (b *misuseBuilder) predicate(predicate flowPredicate) *misuseExpression {
+	if predicate.Kind == 'b' {
+		return b.expressionMode(predicate.Left, false)
+	}
+	left := &misuseExpression{Kind: 's', Scalar: scalarOf(constant.MakeBool(true))}
+	if predicate.Left != nil {
+		left = b.expressionMode(predicate.Left, false)
+	}
+	if predicate.Kind == 'f' || predicate.Kind == 'n' {
+		if length, known := arrayRangeSize(b.c.pass.TypesInfo.TypeOf(predicate.Left)); known {
+			left = &misuseExpression{Kind: 's', Scalar: scalarOf(constant.MakeInt64(length))}
+		}
+		if left == nil {
+			return nil
+		}
+		op := token.GTR
+		if predicate.Kind == 'n' {
+			op = token.LEQ
+		}
+		return &misuseExpression{Kind: 'r', Left: left, Op: op}
+	}
+	right := b.expressionMode(predicate.Right, false)
+	if left == nil || right == nil {
+		return nil
+	}
+	return &misuseExpression{Kind: 'o', Op: token.EQL, Type: scalarType{Kind: types.Bool}, Left: left, Right: right}
 }

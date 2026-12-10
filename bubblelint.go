@@ -2,14 +2,14 @@
 package bubblelint
 
 import (
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
 	"go/version"
 	"maps"
-	"strings"
-	"unicode"
+	"sort"
 
 	"golang.org/x/tools/go/analysis"
 )
@@ -62,6 +62,7 @@ type testContext struct {
 	bubble   bool
 	synctest bool
 	suite    types.Type
+	owner    *cleanupOwner
 }
 
 type state struct {
@@ -72,6 +73,12 @@ type state struct {
 	suppressMigration bool
 	tests             map[types.Object]testContext
 	values            map[types.Object]argumentValue
+	typeArgs          []scalarType
+	frame             *valueFrame[types.Object]
+	store             *valueStore
+	finishing         *cleanupOwner
+	recoverable       bool
+	references        map[types.Object]valueReference[types.Object]
 }
 
 type visitKey struct {
@@ -82,9 +89,12 @@ type visitKey struct {
 	suppressSleep     bool
 	suppressMigration bool
 	bindings          string
+	finishing         *cleanupOwner
 }
 
 type checker struct {
+	activeValues map[*ast.BlockStmt]*valueWidening[types.Object]
+
 	pass            *analysis.Pass
 	checks          checkSet
 	functions       map[*types.Func]function
@@ -92,13 +102,20 @@ type checker struct {
 	functionResults map[types.Object]functionResult
 	assigned        map[types.Object]bool
 	assignments     map[types.Object]int
+	zeroValues      map[types.Object]scalar
+	escaping        map[types.Object]bool
+	capturedWrites  map[types.Object]bool
+	capturedCells   map[types.Object]bool
+	captures        map[*ast.BlockStmt]map[types.Object]bool
 	timeouts        map[*ast.CallExpr]bool
-	visited         map[visitKey]bool
+	visited         map[visitKey]callOutcome
 	reported        map[token.Pos]map[string]bool
 	roots           []function
+	entries         []testEntry
 	suiteTMutable   bool
 	suiteEntries    map[*ast.BlockStmt]bool
 	misuseFacts     map[*types.Func]*misuseProgram
+	cleanupOwners   map[cleanupOwner]*cleanupOwner
 
 	parallelFixes      map[*ast.CallExpr][]analysis.SuggestedFix
 	migrationFixes     map[*ast.CallExpr][]analysis.SuggestedFix
@@ -126,13 +143,22 @@ func newChecker(pass *analysis.Pass, checks checkSet) *checker {
 		aliases:         make(map[types.Object]ast.Expr),
 		functionResults: make(map[types.Object]functionResult),
 		assigned:        make(map[types.Object]bool),
+		zeroValues:      make(map[types.Object]scalar),
+		escaping:        make(map[types.Object]bool),
+		capturedWrites:  make(map[types.Object]bool),
+		capturedCells:   make(map[types.Object]bool),
+		captures:        make(map[*ast.BlockStmt]map[types.Object]bool),
 		timeouts:        make(map[*ast.CallExpr]bool),
-		visited:         make(map[visitKey]bool),
+		visited:         make(map[visitKey]callOutcome),
 		reported:        make(map[token.Pos]map[string]bool),
 	}
 }
 
 func (c *checker) collect(includeProduction bool) {
+	if c.captures == nil {
+		c.captures = make(map[*ast.BlockStmt]map[types.Object]bool)
+	}
+	var loops []ast.Node
 	for _, file := range c.pass.Files {
 		if ast.IsGenerated(file) && !includeProduction {
 			continue
@@ -142,14 +168,19 @@ func (c *checker) collect(includeProduction bool) {
 				obj, _ := c.pass.TypesInfo.Defs[n.Name].(*types.Func)
 				fn := function{n.Body, n.Type.Params}
 				c.functions[obj] = fn
-				if !ast.IsGenerated(file) && c.isTest(n, file) {
-					c.roots = append(c.roots, fn)
+				if !ast.IsGenerated(file) {
+					if kind := c.testingEntry(n, file); kind != 0 {
+						c.entries = append(c.entries, testEntry{fn, kind})
+						if kind == 'T' {
+							c.roots = append(c.roots, fn)
+						}
+					}
 				}
 			}
 		}
 	}
 	// Misuse checks start at tests; migration summaries also inspect production.
-	if len(c.roots) == 0 && !includeProduction {
+	if len(c.entries) == 0 && !includeProduction {
 		return
 	}
 	// A function value or T alias is followed only if it has one assignment.
@@ -185,6 +216,30 @@ func (c *checker) collect(includeProduction bool) {
 				// Parameters and named results already have a value on entry.
 				recordEntry(n.Params)
 				recordEntry(n.Results)
+			case *ast.FuncLit:
+				used := make(map[types.Object]bool)
+				c.captures[n.Body] = used
+				ast.Inspect(n.Body, func(child ast.Node) bool {
+					if id, ok := child.(*ast.Ident); ok {
+						if obj, ok := c.pass.TypesInfo.Uses[id].(*types.Var); ok && (obj.Pos() < n.Pos() || obj.Pos() >= n.End()) {
+							used[obj] = true
+						}
+					}
+					if binding, ok := bindingOf(child); ok {
+						for _, lhs := range binding.Left {
+							if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
+								obj := c.pass.TypesInfo.ObjectOf(id)
+								if obj != nil && (obj.Pos() < n.Pos() || obj.Pos() >= n.End()) {
+									c.capturedWrites[obj] = true
+								}
+							}
+						}
+					}
+					return true
+				})
+			case *ast.ForStmt:
+				loops = append(loops, n)
+
 			case *ast.AssignStmt:
 				for i, lhs := range n.Lhs {
 					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
@@ -200,6 +255,7 @@ func (c *checker) collect(includeProduction bool) {
 					}
 				}
 			case *ast.RangeStmt:
+				loops = append(loops, n)
 				for _, lhs := range []ast.Expr{n.Key, n.Value} {
 					if id, ok := ast.Unparen(lhs).(*ast.Ident); ok {
 						writes[c.pass.TypesInfo.ObjectOf(id)]++
@@ -208,6 +264,9 @@ func (c *checker) collect(includeProduction bool) {
 			case *ast.ValueSpec:
 				for i, id := range n.Names {
 					obj := c.pass.TypesInfo.Defs[id]
+					if len(n.Values) == 0 && obj != nil {
+						c.zeroValues[obj] = zeroScalar(obj.Type(), c.pass.TypesSizes)
+					}
 					writes[obj]++
 					if len(n.Names) == len(n.Values) {
 						c.aliases[obj] = n.Values[i]
@@ -223,7 +282,9 @@ func (c *checker) collect(includeProduction bool) {
 				}
 			case *ast.UnaryExpr:
 				if id, ok := ast.Unparen(n.X).(*ast.Ident); ok && n.Op == token.AND {
-					writes[c.pass.TypesInfo.ObjectOf(id)] += 2
+					obj := c.pass.TypesInfo.ObjectOf(id)
+					writes[obj] += 2
+					c.escaping[obj] = true
 				}
 			}
 			return true
@@ -234,7 +295,25 @@ func (c *checker) collect(includeProduction bool) {
 			delete(c.aliases, obj)
 		}
 	}
+	for _, used := range c.captures {
+		for obj := range used {
+			if writes[obj] > 1 {
+				for _, loop := range loops {
+					if obj.Pos() >= loop.Pos() && obj.Pos() < loop.End() {
+						c.escaping[obj] = true
+					}
+				}
+			}
+		}
+	}
 	c.assignments = writes
+	for _, used := range c.captures {
+		for obj := range used {
+			if writes[obj] > 1 && c.trackValue(obj) {
+				c.capturedCells[obj] = true
+			}
+		}
+	}
 	for obj, count := range writes {
 		if count != 1 {
 			delete(c.functionResults, obj)
@@ -248,7 +327,7 @@ func (c *checker) collect(includeProduction bool) {
 
 func (c *checker) run() {
 	c.collect(false)
-	if len(c.roots) == 0 {
+	if len(c.entries) == 0 {
 		return
 	}
 	if c.checks&checkST003 != 0 {
@@ -262,40 +341,18 @@ func (c *checker) run() {
 	if c.checks&migrationChecks != 0 {
 		c.findMigrationFixes()
 	}
-	for _, root := range c.roots {
-		c.invoke(root, state{}, nil, &testContext{})
+	for _, entry := range c.entries {
+		s := state{store: newValueStore()}
+		var context *testContext
+		if entry.kind == 'T' || entry.kind == 'B' || entry.kind == 'F' {
+			context = c.ownedTest(entry.function.body.Pos(), false, false)
+		}
+		c.invoke(entry.function, s, nil, context)
 	}
 }
 
 func (c *checker) isTest(fn *ast.FuncDecl, file *ast.File) bool {
-	if fn.Recv != nil || !strings.HasSuffix(c.pass.Fset.Position(file.Pos()).Filename, "_test.go") ||
-		!strings.HasPrefix(fn.Name.Name, "Test") {
-		return false
-	}
-	suffix := strings.TrimPrefix(fn.Name.Name, "Test")
-	if suffix != "" {
-		for _, r := range suffix {
-			if unicode.IsLower(r) {
-				return false
-			}
-			break
-		}
-	}
-	obj, _ := c.pass.TypesInfo.Defs[fn.Name].(*types.Func)
-	if obj == nil {
-		return false
-	}
-	sig := obj.Type().(*types.Signature)
-	return !sig.Variadic() && sig.Params().Len() == 1 && sig.Results().Len() == 0 && isTestingT(sig.Params().At(0).Type())
-}
-
-func isTestingT(t types.Type) bool {
-	pointer, ok := types.Unalias(t).(*types.Pointer)
-	if !ok {
-		return false
-	}
-	named, ok := types.Unalias(pointer.Elem()).(*types.Named)
-	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "testing" && named.Obj().Name() == "T"
+	return c.testingEntry(fn, file) == 'T'
 }
 
 func (c *checker) resolve(expr ast.Expr) ast.Expr {
@@ -353,44 +410,16 @@ func (c *checker) callable(expr ast.Expr) (function, bool) {
 // callback follows a known callback body or checks a standard-library function
 // value whose body is outside this package. Diagnostics belong to the callback
 // expression at this registration site, including when it is an alias.
-func (c *checker) callback(expr ast.Expr, s state, callbackT *testContext) {
-	if value, known := c.boundArgument(expr, s); known {
-		c.invokeArgument(value, s, nil, callbackT, expr)
-		return
+func (c *checker) callback(expr ast.Expr, s state, callbackT *testContext, future ...bool) {
+	value := c.argument(expr, s)
+	if len(future) > 0 && future[0] {
+		value = concurrentValue(value, s.store)
 	}
-	if fn, ok := c.callable(expr); ok {
-		c.invoke(fn, s, nil, callbackT)
-		return
+	var site ast.Node = expr
+	if value.callback && value.source != nil {
+		site = value.source
 	}
-	if c.checks&misuseChecks == 0 {
-		return
-	}
-	c.checkBubbleOnly(expr, expr, s)
-	if target, receiver := c.misuseTarget(expr); target != nil && target.Program != nil {
-		closure := &misuseClosure{target: target}
-		if receiver != nil {
-			closure.receiver = c.argument(receiver, s)
-		}
-		c.invokeMisuse(closure, s, nil, callbackT, expr)
-	}
-	selector, ok := c.resolve(expr).(*ast.SelectorExpr)
-	if !ok {
-		return
-	}
-	selection := c.pass.TypesInfo.Selections[selector]
-	if selection == nil || !isTestingT(selection.Recv()) || !c.named(expr, "testing", "Parallel") {
-		return
-	}
-	context, known := c.testContext(selector.X, s)
-	if selection.Kind() == types.MethodExpr {
-		known = callbackT != nil
-		if known {
-			context = *callbackT
-		}
-	}
-	if known && context.synctest {
-		c.report(expr, "ST003", "testing.T.Parallel must not be called on the *testing.T provided by synctest.Test")
-	}
+	c.invokeArgument(value, s, nil, callbackT, site)
 }
 
 func (c *checker) checkBubbleOnly(expr ast.Expr, site ast.Node, s state) {
@@ -426,6 +455,18 @@ func (c *checker) methodCall(call *ast.CallExpr) (*types.Func, ast.Expr, []ast.E
 }
 
 func (c *checker) testContext(expr ast.Expr, s state) (testContext, bool) {
+	if value, known := c.boundArgument(expr, s); known {
+		if value.test != nil {
+			return *value.test, true
+		}
+		return testContext{}, false
+	}
+	if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
+		if context, known := s.tests[c.pass.TypesInfo.ObjectOf(id)]; known {
+			return context, true
+		}
+	}
+
 	if call, ok := c.resolve(expr).(*ast.CallExpr); ok {
 		if method, receiver, args := c.methodCall(call); !c.suiteTMutable && testifySuiteMethod(method, "T") && len(args) == 0 {
 			return c.testContext(receiver, s)
@@ -443,16 +484,36 @@ func (c *checker) testContext(expr ast.Expr, s state) (testContext, bool) {
 	return testContext{}, false
 }
 
-func (c *checker) invoke(fn function, s state, args []ast.Expr, callbackT *testContext) bool {
-	return c.invokeValues(fn, s, c.arguments(args, s), callbackT)
+func (c *checker) invoke(fn function, s state, args []ast.Expr, callbackT *testContext, spread ...bool) bool {
+	return c.invokeValues(fn, s, c.arguments(args, s), callbackT, spread...)
 }
 
-func (c *checker) invokeValues(fn function, s state, args []argumentValue, callbackT *testContext) bool {
+func (c *checker) invokeValues(fn function, s state, args []argumentValue, callbackT *testContext, spread ...bool) bool {
+	s.finishing = nil
+	if callbackT != nil {
+		s.finishing = callbackT.owner
+	}
+	if s.store == nil {
+		s.store = newValueStore()
+	}
+	callerStore := s.store
+	s.store = callerStore.clone()
+	s.store.exit, s.store.recovered = returnsNormally, false
+	s = refreshState(s)
+	count, variadic := 0, false
+	if fn.params != nil {
+		for _, field := range fn.params.List {
+			count += len(field.Names)
+			_, variadic = field.Type.(*ast.Ellipsis)
+		}
+	}
+	args = packArguments(args, count, variadic, len(spread) > 0 && spread[0])
 	reviewCaller := !s.suppressMigration
 	if c.checks&(migrationChecks|checkST102) != 0 && !s.bubble && !s.suppressMigration {
 		s.suppressMigration = c.migrationBarriers[fn.body]
 	}
 	bindings, values := capturedArguments(s, fn.body.Pos())
+	parameters := make(map[types.Object]bool)
 	index := 0
 	if fn.params != nil {
 		for _, field := range fn.params.List {
@@ -463,27 +524,87 @@ func (c *checker) invokeValues(fn function, s state, args []argumentValue, callb
 				} else if index < len(args) {
 					value = args[index]
 				}
+				value = adaptArgument(value, collectionKind(c.pass.TypesInfo.Defs[name].Type()))
+				if value.depth() > 0 {
+					value.callback = true
+				}
 				obj := c.pass.TypesInfo.Defs[name]
+				parameters[obj] = true
 				delete(bindings, obj)
 				delete(values, obj)
-				if obj != nil && !c.assigned[obj] {
+				if obj != nil && c.trackValue(obj) {
+					values[obj] = value
 					if value.test != nil {
 						bindings[obj] = *value.test
-					} else if value.boolean != 0 || value.local != nil || value.remote != nil {
-						values[obj] = value
 					}
 				}
 				index++
 			}
 		}
 	}
-	s.tests, s.values = bindings, values
-	key := visitKey{fn.body, s.bubble, s.background, s.async, s.suppressSleep, s.suppressMigration, argumentBindingsKey(bindings, values)}
-	if result, seen := c.visited[key]; seen {
-		return result
+	if widening := c.activeValues[fn.body]; widening != nil {
+		values = widening.apply(values)
 	}
+	for obj, reference := range s.references {
+		if value, captured := values[obj]; captured && !parameters[obj] {
+			s.store.write(reference.location(), value)
+		}
+	}
+	s.tests, s.values = bindings, values
+	identity := argumentBindingsKey(bindings, values, s.store) + fmt.Sprint(s.typeArgs, s.recoverable)
+	var locations []string
+	for obj, reference := range s.references {
+		if _, captured := values[obj]; captured && !parameters[obj] && c.capturedWrites[obj] {
+			locations = append(locations, fmt.Sprintf("/%d@%p", obj.Pos(), reference.frame))
+		}
+	}
+	sort.Strings(locations)
+	for _, location := range locations {
+		identity += location
+	}
+	key := visitKey{fn.body, s.bubble, s.background, s.async, s.suppressSleep, s.suppressMigration, identity, s.finishing}
+	if result, seen := c.visited[key]; seen {
+		result.apply(callerStore, s.recoverable)
+		return result.async
+	}
+	frame := &valueFrame[types.Object]{}
+	references := make(map[types.Object]valueReference[types.Object])
+	for obj, reference := range s.references {
+		if _, captured := values[obj]; captured {
+			references[obj] = reference
+		}
+	}
+	if fn.params != nil {
+		for _, field := range fn.params.List {
+			for _, name := range field.Names {
+				obj := c.pass.TypesInfo.Defs[name]
+				if c.capturedCells[obj] {
+					reference := valueReference[types.Object]{frame: frame, key: obj, writable: c.capturedWrites[obj]}
+					references[obj] = reference
+					s.store.write(reference.location(), values[obj])
+				}
+			}
+		}
+	}
+	s.frame, s.references = frame, references
+	if c.activeValues == nil {
+		c.activeValues = make(map[*ast.BlockStmt]*valueWidening[types.Object])
+	}
+	previous, recursive := c.activeValues[fn.body]
+	if !recursive {
+		widening := new(valueWidening[types.Object])
+		widening.apply(values)
+		c.activeValues[fn.body] = widening
+	}
+	defer func() {
+		if recursive {
+			c.activeValues[fn.body] = previous
+		} else {
+			delete(c.activeValues, fn.body)
+		}
+	}()
 	// Seed the result before descending so recursive helpers terminate.
-	c.visited[key] = s.async
+	c.visited[key] = callOutcome{async: s.async, exit: returnsNormally}
 	if c.checks&checkST102 != 0 && !s.bubble && !s.background && reviewCaller && len(s.tests) != 0 &&
 		(!s.suppressMigration || c.reviewScopes[fn.body] != nil) {
 		c.findReviewCandidates(fn.body, s)
@@ -493,13 +614,36 @@ func (c *checker) invokeValues(fn function, s state, args []argumentValue, callb
 	if c.explainMigration && !s.bubble && !s.background && len(s.tests) != 0 {
 		c.explainMigrationCandidate(fn.body)
 	}
-	c.visited[key] = result
+	outcome := s.store.outcome(callerStore, result)
+	outcome.recovered = s.recoverable && outcome.recovered
+	outcome.apply(callerStore, s.recoverable)
+	c.visited[key] = outcome
 	return result
 }
 
 func (c *checker) call(call *ast.CallExpr, s *state) {
+	if !s.store.exit.continues() {
+		return
+	}
+	if exit := c.callExit(call); exit != 0 {
+		s.store.exit = exit
+		return
+	}
+	if id, ok := c.resolve(call.Fun).(*ast.Ident); ok {
+		if builtin, ok := c.pass.TypesInfo.ObjectOf(id).(*types.Builtin); ok && builtin.Name() == "recover" && s.recoverable {
+			s.store.recovered = true
+			return
+		}
+	}
+	callerRecoverable := s.recoverable
+	s.recoverable = false
+	defer func() { s.recoverable = callerRecoverable }()
 	if value, known := c.boundArgument(call.Fun, *s); known {
-		s.async = c.invokeArgument(value, *s, c.arguments(call.Args, *s), nil, call) || s.async
+		var site ast.Node = call
+		if value.callback && value.source != nil {
+			site = value.source
+		}
+		s.async = c.invokeArgument(value, *s, c.arguments(call.Args, *s), nil, site, call.Ellipsis.IsValid()) || s.async
 		return
 	}
 	if c.callTestifySuite(call, *s) {
@@ -518,7 +662,7 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 			inner.bubble, inner.background, inner.async = true, false, false
 			var callbackT *testContext
 			if index == 1 {
-				callbackT = &testContext{bubble: true, synctest: true}
+				callbackT = c.ownedTest(call.Pos(), true, true)
 			}
 			c.callback(call.Args[index], inner, callbackT)
 		}
@@ -535,12 +679,15 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 	}
 	if c.named(call.Fun, "context", "AfterFunc") || c.named(call.Fun, "time", "AfterFunc") {
 		s.async = true
+		if len(call.Args) == 2 && c.named(call.Fun, "context", "AfterFunc") {
+			concurrentValue(c.argument(call.Args[1], *s), s.store)
+		}
 		// Context cancellation may happen in a different bubble. Its callback
 		// cannot be assigned an execution context from registration alone.
 		if c.named(call.Fun, "time", "AfterFunc") && len(call.Args) == 2 {
 			worker := *s
 			worker.background = true
-			c.callback(call.Args[1], worker, nil)
+			c.callback(call.Args[1], worker, nil, true)
 		}
 	}
 	method, receiver, args := c.methodCall(call)
@@ -549,47 +696,23 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 			s.async = true
 			worker := *s
 			worker.background = true
-			c.callback(args[0], worker, nil)
+			c.callback(args[0], worker, nil, true)
 		}
-		if method.Pkg().Path() == "testing" && isTestingT(c.pass.TypesInfo.TypeOf(receiver)) {
-			context, known := c.testContext(receiver, *s)
-			if known && context.synctest && c.checks&checkST003 != 0 {
-				switch method.Name() {
-				case "Run", "Parallel", "Deadline":
-					c.report(call, "ST003", "testing.T."+method.Name()+" must not be called on the *testing.T provided by synctest.Test", c.parallelFixes[call]...)
-				}
-			}
-			index := -1
-			if method.Name() == "Run" {
-				index = 1
-			} else if method.Name() == "Cleanup" {
-				index = 0
-			}
-			if index >= 0 && index < len(args) {
-				inner := *s
-				inner.async = false
-				inner.suppressSleep = false
-				var callbackT *testContext
-				if method.Name() == "Cleanup" {
-					if !known {
-						return
-					}
-					// Cleanup runs with its owning T, possibly after the
-					// registering goroutine's bubble has exited.
-					inner.bubble = context.bubble
-				} else {
-					// Run creates an ordinary T in the caller's bubble.
-					callbackT = &testContext{bubble: s.bubble}
-					if callback, ok := c.callable(args[index]); ok {
-						if _, independent := c.contextProofs[callback.body]; independent && !c.reviewBarriers[callback.body] {
-							// Its SSA result describes a separate bubble boundary,
-							// with parent captures left unknown.
-							inner.suppressMigration = false
-						}
+		if method.Pkg().Path() == "testing" && isTestingOwner(c.pass.TypesInfo.TypeOf(receiver)) {
+			c.testingCall(method.Name(), c.argument(receiver, *s), c.arguments(args, *s), *s, call, func(value argumentValue, path state, context *testContext) {
+				index, _ := testingCallback(method.Name())
+				if callback, ok := c.callable(args[index]); ok {
+					if _, independent := c.contextProofs[callback.body]; independent && !c.reviewBarriers[callback.body] {
+						path.suppressMigration = false
 					}
 				}
-				c.callback(args[index], inner, callbackT)
-			}
+				var site ast.Node = args[index]
+				if value.callback && value.source != nil {
+					site = value.source
+				}
+				c.invokeArgument(value, path, nil, context, site)
+			})
+			return
 		}
 	}
 	if fn, ok := c.callable(call.Fun); ok {
@@ -599,6 +722,9 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 		// A method expression includes its receiver as the first argument,
 		// while the declaration's parameter list contains only explicit args.
 		inner := *s
+		if c.object(call.Fun) != nil {
+			inner.typeArgs = specializeTypes(c.typeArguments(call.Fun), s.typeArgs)
+		}
 		if method != nil {
 			receiverObject := method.Origin().Type().(*types.Signature).Recv()
 			if context, known := c.testContext(receiver, *s); known && !c.assigned[receiverObject] {
@@ -606,13 +732,13 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 				inner.tests[receiverObject] = context
 			}
 		}
-		s.async = c.invoke(fn, inner, args, nil) || s.async
+		s.async = c.invoke(fn, inner, args, nil, call.Ellipsis.IsValid()) || s.async
 	} else if target, recv := c.misuseTarget(call.Fun); target != nil && target.Program != nil {
-		closure := &misuseClosure{target: target}
+		closure := &misuseClosure{target: target, typeArgs: specializeTypes(target.TypeArgs, s.typeArgs)}
 		if recv != nil {
 			closure.receiver = c.argument(recv, *s)
 		}
-		s.async = c.invokeMisuse(closure, *s, c.arguments(call.Args, *s), nil, call) || s.async
+		s.async = c.invokeMisuse(closure, *s, c.arguments(call.Args, *s), nil, call, call.Ellipsis.IsValid()) || s.async
 	}
 }
 

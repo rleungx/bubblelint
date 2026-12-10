@@ -50,7 +50,7 @@ func (c *checker) migrationEntryPoints(callers map[*ast.BlockStmt]map[*ast.Block
 		if suiteTrace != nil {
 			// Cache keys describe execution contexts, not the entry root.
 			// Revisit shared helpers so one suite cannot inherit another's hooks.
-			suiteTrace.visited = make(map[visitKey]bool)
+			suiteTrace.visited = make(map[visitKey]callOutcome)
 			suiteTrace.suiteEntries = make(map[*ast.BlockStmt]bool)
 			suiteTrace.invoke(root, state{}, nil, &testContext{})
 			for body := range suiteTrace.suiteEntries {

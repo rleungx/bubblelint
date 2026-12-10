@@ -36,6 +36,7 @@ func (c *checker) callTestifySuite(call *ast.CallExpr, s state) bool {
 		inner.async, inner.suppressMigration = false, true
 		if known {
 			context.bubble, context.synctest = s.bubble, false
+			context.owner = c.ownedTest(call.Pos(), s.bubble, false).owner
 			inner.tests = maps.Clone(s.tests)
 			if id, ok := c.resolve(receiver).(*ast.Ident); ok {
 				inner.tests[c.pass.TypesInfo.ObjectOf(id)] = context
@@ -45,6 +46,7 @@ func (c *checker) callTestifySuite(call *ast.CallExpr, s state) bool {
 		c.callback(args[1], inner, nil)
 		if known {
 			c.invokeSuiteHook(context.suite, "TearDownSubTest", inner, &context)
+			c.finishCleanup(context.owner, s.store)
 		}
 		return true
 	}
@@ -73,18 +75,20 @@ func (c *checker) callTestifySuite(call *ast.CallExpr, s state) bool {
 	if known && parent.synctest {
 		c.report(call, "ST003", "suite.Run calls testing.T.Run on the *testing.T provided by synctest.Test")
 	} else {
-		context := &testContext{bubble: s.bubble, suite: typ}
-		for _, hook := range []string{"SetupTest", "BeforeTest"} {
-			c.invokeSuiteHook(typ, hook, inner, context)
-		}
 		for _, method := range tests {
+			context := c.ownedTest(method.Pos(), s.bubble, false)
+			context.suite = typ
+			for _, hook := range []string{"SetupTest", "BeforeTest"} {
+				c.invokeSuiteHook(typ, hook, inner, context)
+			}
 			sig := method.Type().(*types.Signature)
 			if sig.Params().Len() == 0 || sig.Variadic() && sig.Params().Len() == 1 {
 				c.invokeSuiteMethod(method, inner, context)
 			}
-		}
-		for _, hook := range []string{"AfterTest", "TearDownTest"} {
-			c.invokeSuiteHook(typ, hook, inner, context)
+			for _, hook := range []string{"AfterTest", "TearDownTest"} {
+				c.invokeSuiteHook(typ, hook, inner, context)
+			}
+			c.finishCleanup(context.owner, s.store)
 		}
 	}
 	for _, hook := range []string{"TearDownSuite", "HandleStats"} {

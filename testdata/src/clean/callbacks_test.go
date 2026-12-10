@@ -67,6 +67,6 @@ func TestUnknownAndShadowedCallbacks(t *testing.T) {
 }
 
 func unknownCleanupOwner(t *testing.T) {
-	t.Cleanup(synctest.Wait)
 	t = nil
+	t.Cleanup(synctest.Wait)
 }

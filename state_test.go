@@ -169,3 +169,23 @@ func namedFunctionVisits(c *checker, name string) int {
 	}
 	return 0
 }
+
+func TestCheckerBoundsRecursiveScalarContexts(t *testing.T) {
+	const source = `package statefixture
+import("runtime";"testing";"testing/synctest")
+func walk(depth int, visit func()) {
+ if depth==runtime.NumCPU(){visit();return}
+ walk(depth+1,visit)
+}
+func TestRecursive(t *testing.T) {
+ walk(0,
+  synctest.Wait, // want "ST001:"
+ )
+}
+`
+	for _, c := range runStateFixture(t, source) {
+		if got := namedFunctionVisits(c, "walk"); got > 2 {
+			t.Errorf("recursive scalar specialization created %d contexts; want at most two", got)
+		}
+	}
+}
