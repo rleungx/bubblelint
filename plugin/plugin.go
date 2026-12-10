@@ -18,6 +18,7 @@ func init() {
 // Settings is decoded strictly so misspelled settings fail configuration.
 type Settings struct {
 	Checks           []string `json:"checks"`
+	TestRunners      []string `json:"test-runners"`
 	ExplainMigration bool     `json:"explain-migration"`
 }
 
@@ -31,7 +32,7 @@ func New(raw any) (register.LinterPlugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	options := bubblelint.Options{Checks: settings.Checks, ExplainMigration: settings.ExplainMigration}
+	options := bubblelint.Options{Checks: settings.Checks, TestRunners: settings.TestRunners, ExplainMigration: settings.ExplainMigration}
 	if err := options.Validate(); err != nil {
 		return nil, err
 	}

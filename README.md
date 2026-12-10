@@ -61,6 +61,37 @@ Explicit `SetT` calls leave `suite.T()` ownership unknown. Suite setup and share
 receiver state are not independent migration boundaries, so migration checks do
 not propose moving entire suite methods into bubbles.
 
+Misuse checks also follow `grpctest.RunSubTests` from
+`google.golang.org/grpc/internal/grpctest`. Only concrete suites registered on
+reachable test paths are analyzed. The runner creates a child T for each
+`Test*(*testing.T)` method, calls `Setup(t)`, and registers `Teardown(t)` as the
+child's first cleanup. Setup and test cleanups therefore run before teardown.
+Promoted methods use their defining package's helper summaries when available.
+Suite methods remain outside automatic migration boundaries.
+
+Other runners implementing this same protocol can be configured by their full
+package path and function name:
+
+```sh
+bubblelint -test-runners=example.com/project/testutil.Run ./...
+```
+
+The runner must be a package function with two arguments, `(*testing.T, suite)`,
+and no results. It must discover exported methods with the `Test` prefix and
+signature `func(*testing.T)`, run each in `t.Run`, and invoke optional
+`Setup(*testing.T)` and `Teardown(*testing.T)` hooks in the order above. This
+setting declares the runner's behavior; it does not infer arbitrary reflection
+protocols. The list replaces the built-in grpctest runner. Use `-test-runners=`
+to disable these models. The corresponding API option is `Options.TestRunners`;
+golangci-lint accepts `test-runners: [example.com/project/testutil.Run]`.
+Testify support is independent of this setting.
+
+The suite's concrete type must be visible at the registration call. Unresolved
+interface values, runners forwarded through function parameters, and runner
+calls inside imported helper summaries are not covered by this model. Shared
+receiver fields are not tracked between methods or hooks. A scan without
+findings does not prove those paths are safe.
+
 Misuse entry points include tests, benchmarks, fuzz targets, `TestMain`, and
 examples that `go test` executes. Benchmark subtests and fuzz callbacks use the
 same callback ownership rules as ordinary tests. Migration checks continue to

@@ -11,14 +11,19 @@ import (
 // either with "-" to disable them.
 type Options struct {
 	Checks []string
+	// TestRunners lists reflected suite runners. Nil uses built-in runners;
+	// an empty slice disables them. See the README for the required protocol.
+	TestRunners []string
 	// ExplainMigration reports why a timeout or sleep candidate was withheld.
 	ExplainMigration bool
 }
 
-// Validate reports invalid check names or selection syntax.
+// Validate reports invalid check selections or test runner names.
 func (o Options) Validate() error {
-	_, err := parseChecks(o.Checks)
-	return err
+	if _, err := parseChecks(o.Checks); err != nil {
+		return err
+	}
+	return newTestRunnerSelection(&o).err
 }
 
 type checkSet uint8

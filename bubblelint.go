@@ -18,6 +18,7 @@ import (
 // are reported when the analyzer runs; use Options.Validate to check them early.
 func New(options *Options) *analysis.Analyzer {
 	selection := newCheckSelection(options)
+	runners := newTestRunnerSelection(options)
 	explain := options != nil && options.ExplainMigration
 	effects := newMigrationEffectsAnalyzer(func() bool {
 		return selection.enabled&(migrationChecks|checkST102) != 0 || explain
@@ -28,15 +29,20 @@ func New(options *Options) *analysis.Analyzer {
 		Doc:      "check testing/synctest usage and find timeout-based concurrent tests",
 		Requires: []*analysis.Analyzer{effects, misuse},
 	}
+	a.Flags.Var(runners, "test-runners", "comma-separated reflected test runner functions; replaces the built-in list")
 	a.Flags.Var(selection, "checks", "comma-separated checks: all, ST001, ST002, ST003, ST100, ST101, ST102; prefix a name with '-' to disable it")
 	a.Flags.BoolVar(&explain, "explain-migration", explain, "explain blocked and unproven migration candidates; does not offer fixes")
 	a.Run = func(pass *analysis.Pass) (any, error) {
 		if selection.err != nil {
 			return nil, selection.err
 		}
+		if runners.err != nil {
+			return nil, runners.err
+		}
 		if selection.enabled != 0 || explain {
 			c := newChecker(pass, selection.enabled)
 			c.explainMigration = explain
+			c.testRunners = runners.names
 			c.effects, _ = pass.ResultOf[effects].(*migrationEffectsResult)
 			c.misuseFacts, _ = pass.ResultOf[misuse].(map[*types.Func]*misuseProgram)
 			c.run()
@@ -112,6 +118,7 @@ type checker struct {
 	reported        map[token.Pos]map[string]bool
 	roots           []function
 	entries         []testEntry
+	testRunners     map[string]bool
 	suiteTMutable   bool
 	suiteEntries    map[*ast.BlockStmt]bool
 	misuseFacts     map[*types.Func]*misuseProgram
@@ -638,6 +645,9 @@ func (c *checker) call(call *ast.CallExpr, s *state) {
 	callerRecoverable := s.recoverable
 	s.recoverable = false
 	defer func() { s.recoverable = callerRecoverable }()
+	if c.callTestRunner(call, *s) {
+		return
+	}
 	if value, known := c.boundArgument(call.Fun, *s); known {
 		var site ast.Node = call
 		if value.callback && value.source != nil {

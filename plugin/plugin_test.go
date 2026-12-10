@@ -158,3 +158,27 @@ func buildAnalyzer(t *testing.T, p register.LinterPlugin) *analysis.Analyzer {
 	}
 	return analyzers[0]
 }
+
+func TestPluginTestRunners(t *testing.T) {
+	runners := []string{"example.com/tests.Run"}
+	p, err := New(map[string]any{"test-runners": runners})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runners[0] = "invalid"
+	first, second := buildAnalyzer(t, p), buildAnalyzer(t, p)
+	if got := first.Flags.Lookup("test-runners").Value.String(); got != "example.com/tests.Run" {
+		t.Fatalf("runners = %s", got)
+	}
+	if err := first.Flags.Set("test-runners", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := second.Flags.Lookup("test-runners").Value.String(); got != "example.com/tests.Run" {
+		t.Fatal("runner configuration is shared")
+	}
+	for _, raw := range []any{"example.com/tests.Run", []string{"invalid"}, []any{nil}} {
+		if _, err := New(map[string]any{"test-runners": raw}); err == nil {
+			t.Fatalf("accepted invalid runners: %v", raw)
+		}
+	}
+}

@@ -109,6 +109,17 @@ func newMisuseFactsAnalyzer(enabled func() bool) *analysis.Analyzer {
 					imported[fn] = nil
 				}
 			}
+			// Reflection can select promoted methods without a selector use in
+			// this package. Keep their imported protocols available to the runner.
+			if pass.AllObjectFacts != nil {
+				for _, objectFact := range pass.AllObjectFacts() {
+					fn, ok := objectFact.Object.(*types.Func)
+					fact, relevant := objectFact.Fact.(*misuseFact)
+					if ok && relevant {
+						imported[fn.Origin()] = fact.Program
+					}
+				}
+			}
 			c.misuseFacts = imported
 			builder := misuseBuilder{c: c, building: make(map[*ast.BlockStmt]bool)}
 			var functions []*types.Func
